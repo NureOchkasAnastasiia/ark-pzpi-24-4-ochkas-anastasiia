@@ -1,0 +1,1155 @@
+Міністерство освіти і науки України
+Харківський національний університет радіоелектроніки
+Факультет комп’ютерних наук
+Кафедра програмної інженерії
+ЗВІТ
+до лабораторної роботи №3
+з дисципліни «Аналіз та рефакторинг коду»
+
+
+Виконала:ст. гр. ПЗПІ-24-4
+Очкас Анастасія КирилівнаПеревірив:асистент кафедри ПІ
+Дашенков Дмитро СергійовичХарків 2026
+1 МЕТА РОБОТИ
+     Метою лабораторної роботи є розроблення та вдосконалення бізнес-логіки серверної частини програмної системи доставки предметів сервісним роботом усередині приміщення (варіант 51) із застосуванням математичних методів оброблення телеметрії та параметрів диспетчеризації, реалізація вбудованих засобів адміністрування, резервного копіювання, керування сертифікатами та аудиту безпеки, забезпечення підтримки інтернаціоналізації й локалізації REST API, а також побудова UML-діаграм діяльності та взаємодії серверної частини.
+2 ХІД РОБОТИ
+     2.1 Опис інженерних рішень
+     У межах виконання лабораторної роботи №3 серверну частину програмної системи, побудовану на базі Java, Spring Boot, PostgreSQL та Redis, розширено модулями математичного аналізу телеметрії роботів, оцінювання стабільності рейсів, розширеного адміністрування платформи та багатомовної локалізації прикладного програмного інтерфейсу (REST API). Загальну архітектуру доповнено такими інженерними рішеннями:
+– математична фільтрація телеметрії робота: обчислення пройденої дистанції ?s за приростами енкодерів лівого та правого коліс, нормалізованого ризику зіткнення з перешкодою Robs ? [0; 1] та автоматичне виявлення хибних спрацювань датчика (noiseSuspected = true) без генерації фіктивних сповіщень OBSTACLE_ALERT під час пакетного приймання даних у PostgreSQL (JSONB) і Redis;
+– диспетчеризація черги та аналітична модель стабільності доставки: динамічний перерахунок рейтингу заявок S із урахуванням базової ваги пріоритету, часу очікування та маси вантажу, а також агрегування затримки рейсу, частоти інцидентів (OBSTACLE_STOP, MARKER_LOST) і рівня заряду акумулятора в єдиний індекс стабільності Idel за 100-бальною шкалою з автоматичним запуском асинхронного LlmExplanationWorker;
+– адміністрування, резервне копіювання та безпека платформи: розширення контролера AdminController сервісом SystemAdminService для динамічного керування параметрами бізнес-логіки, створення та відновлення JSONB-знімків резервних копій, експорту/імпорту конфігурації, валідації та відкликання X.509-сертифікатів із SHA-256 відбитком, GDPR-анонімізації облікових записів і ведення журналу аудиту;
+– інтернаціоналізація, локалізація та обробка помилок: використання сервісу I18nService для визначення мови за заголовком Accept-Language (uk / en), форматування часових міток у форматах UTC і локального часового поясу користувача, а також локалізований перехоплювач винятків GlobalExceptionHandler.
+     2.2 Математичні моделі та програмна реалізація бізнес-логіки
+     Першим компонентом математичної обробки даних є сервіс аналізу телеметричних сигналів мобільного робота TelemetrySignalAnalyzerService. Під час надходження кожного запису телеметрії з пакету сервер обчислює приріст пройденого шляху ?s між послідовними відліками енкодерів лівого та правого ведучих коліс:
+?s =  (??e?_L  + ??e?_R)/2  · c_tick(2.1)     де ?eL, ?eR — прирости лічильників лівого та правого енкодерів за інтервал між повідомленнями; ctick = 0,0025 м/імпульс — калібрувальний коефіцієнт довжини дуги одного імпульсу колеса. Для оцінювання загрози зіткнення з перешкодами обчислюється нормалізований індекс ризику Robs ? [0; 1]:
+R_obs  = clamp(1.0 - d/d_safe , 0.0, 1.0)(2.2)     де d — поточна відстань до перешкоди (поле obstacleDistanceCm), а dsafe = 120,0 см — безпечна дистанція гальмування робота. Для подій типу OBSTACLE_STOP виконується перевірка достовірності вимірювання: якщо відстань виходить за межі коректного діапазону (d ? 0 або d > 250 см) або фіксується зупинка за умови d > dsafe і швидкості понад 0,35 м/с, подія позначається прапорцем noiseSuspected = true та записується у JSONB-поле payload без створення хибного сповіщення OBSTACLE_ALERT та штучного нарощування затримки.
+     Сервіс математичного аналізу телеметрії робота (TelemetrySignalAnalyzerService.java):
+package com.ochkas.robotdelivery.service;
+ 
+import com.ochkas.robotdelivery.dto.request.TelemetryEventItem;
+import com.ochkas.robotdelivery.entity.enums.TelemetryEventType;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+ 
+@Service
+public class TelemetrySignalAnalyzerService {
+ 
+    @Value("${app.telemetry.wheel-tick-meters:0.0025}")
+    private double tickMeters;
+ 
+    @Value("${app.telemetry.safe-distance-cm:120.0}")
+    private double safeDistanceCm;
+ 
+    @Value("${app.telemetry.max-valid-obstacle-cm:250.0}")
+    private double maxValidObstacleCm;
+ 
+    @Value("${app.telemetry.min-noise-speed-mps:0.35}")
+    private double minNoiseSpeedMps;
+ 
+    public record SignalAnalysisResult(
+            double deltaDistanceMeters,
+            double obstacleRisk,
+            boolean noiseSuspected
+    ) {}
+ 
+    public SignalAnalysisResult analyze(
+            TelemetryEventItem item,
+            Long prevEncoderLeft,
+            Long prevEncoderRight
+    ) {
+        double deltaDist = 0.0;
+        if (item.encoderLeft() != null && item.encoderRight() != null
+                && prevEncoderLeft != null && prevEncoderRight != null) {
+            long dLeft = item.encoderLeft() - prevEncoderLeft;
+            long dRight = item.encoderRight() - prevEncoderRight;
+            if (dLeft >= 0 && dRight >= 0) {
+                deltaDist = Math.round((((dLeft + dRight) / 2.0) * tickMeters) * 1000.0) / 1000.0;
+            }
+        }
+ 
+        double obstacleRisk = 0.0;
+        double distCm = item.obstacleDistanceCm() != null ? item.obstacleDistanceCm() : safeDistanceCm;
+        if (item.obstacleDistanceCm() != null && safeDistanceCm > 0) {
+            double rawRisk = 1.0 - (distCm / safeDistanceCm);
+            obstacleRisk = Math.round(Math.max(0.0, Math.min(1.0, rawRisk)) * 100.0) / 100.0;
+        }
+ 
+        double speed = item.speed() != null ? item.speed() : 0.0;
+        boolean invalidDistanceSpike = (distCm <= 0.0) || (distCm > maxValidObstacleCm);
+        boolean falseStopAtHighSpeed = (distCm > safeDistanceCm) && (speed > minNoiseSpeedMps);
+        boolean noiseSuspected = (item.eventType() == TelemetryEventType.OBSTACLE_STOP)
+                && (invalidDistanceSpike || falseStopAtHighSpeed);
+ 
+        return new SignalAnalysisResult(deltaDist, obstacleRisk, noiseSuspected);
+    }
+}
+     Інтеграцію аналізу сигналів та фільтрації фонового шуму в процес пакетного приймання телеметрії з бортового буфера робота реалізовано у методі ingestBatch сервісу TelemetryService із контролем ідемпотентності за трійкою (robot_id, occurred_at, event_type) та оперативним кешуванням стану робота в Redis:
+     Оновлений сервіс пакетної обробки телеметрії (TelemetryService.java):
+package com.ochkas.robotdelivery.service;
+ 
+import com.ochkas.robotdelivery.config.ResourceNotFoundException;
+import com.ochkas.robotdelivery.dto.request.TelemetryBatchRequest;
+import com.ochkas.robotdelivery.dto.request.TelemetryEventItem;
+import com.ochkas.robotdelivery.dto.response.TelemetryBatchResponse;
+import com.ochkas.robotdelivery.dto.response.TelemetryLogResponse;
+import com.ochkas.robotdelivery.entity.DeliveryRequest;
+import com.ochkas.robotdelivery.entity.Robot;
+import com.ochkas.robotdelivery.entity.Station;
+import com.ochkas.robotdelivery.entity.TelemetryLog;
+import com.ochkas.robotdelivery.entity.enums.NotificationType;
+import com.ochkas.robotdelivery.entity.enums.TelemetryEventType;
+import com.ochkas.robotdelivery.repository.DeliveryRequestRepository;
+import com.ochkas.robotdelivery.repository.RobotRepository;
+import com.ochkas.robotdelivery.repository.StationRepository;
+import com.ochkas.robotdelivery.repository.TelemetryLogRepository;
+import lombok.RequiredArgsConstructor;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+ 
+import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+ 
+@Service
+@RequiredArgsConstructor
+public class TelemetryService {
+ 
+    private final TelemetryLogRepository telemetryRepository;
+    private final RobotRepository robotRepository;
+    private final DeliveryRequestRepository deliveryRepository;
+    private final StationRepository stationRepository;
+    private final NotificationService notificationService;
+    private final RedisStateCacheService cacheService;
+    private final TelemetrySignalAnalyzerService signalAnalyzer;
+ 
+    @Transactional
+    public TelemetryBatchResponse ingestBatch(TelemetryBatchRequest req) {
+        Robot robot = robotRepository.findByRobotUid(req.robotUid())
+                .orElseThrow(() -> new ResourceNotFoundException("Robot not found: " + req.robotUid()));
+        if (req.batteryPercent() != null) {
+            robot.setBatteryPercent(req.batteryPercent());
+        }
+        Instant now = Instant.now();
+        robot.setLastSeenAt(now);
+        robotRepository.save(robot);
+        cacheService.cacheRobotState(robot.getRobotUid(),
+                "{\"status\":\"" + robot.getStatus() + "\",\"battery\":" + robot.getBatteryPercent() + "}");
+ 
+        List<TelemetryLog> lastLogs = telemetryRepository
+                .findAllByRobotIdOrderByOccurredAtDesc(robot.getId(), PageRequest.of(0, 1));
+        Long prevLeft = lastLogs.isEmpty() ? null : lastLogs.get(0).getEncoderLeft();
+        Long prevRight = lastLogs.isEmpty() ? null : lastLogs.get(0).getEncoderRight();
+ 
+        int accepted = 0;
+        int skipped = 0;
+        for (TelemetryEventItem item : req.events()) {
+            if (telemetryRepository.existsByRobotIdAndOccurredAtAndEventType(
+                    robot.getId(), item.occurredAt(), item.eventType())) {
+                skipped++;
+                continue;
+            }
+            var analysis = signalAnalyzer.analyze(item, prevLeft, prevRight);
+            Map<String, Object> enrichedPayload = new LinkedHashMap<>();
+            if (item.payload() != null) {
+                enrichedPayload.putAll(item.payload());
+            }
+            enrichedPayload.put("deltaDistanceMeters", analysis.deltaDistanceMeters());
+            enrichedPayload.put("obstacleRisk", analysis.obstacleRisk());
+            enrichedPayload.put("noiseSuspected", analysis.noiseSuspected());
+ 
+            if (item.encoderLeft() != null && item.encoderRight() != null) {
+                prevLeft = item.encoderLeft();
+                prevRight = item.encoderRight();
+            }
+ 
+            DeliveryRequest delivery = item.deliveryRequestId() != null
+                    ? deliveryRepository.findById(item.deliveryRequestId()).orElse(null)
+                    : null;
+            Station station = item.stationId() != null
+                    ? stationRepository.findById(item.stationId()).orElse(null)
+                    : null;
+ 
+            telemetryRepository.save(TelemetryLog.builder()
+                    .robot(robot)
+                    .deliveryRequest(delivery)
+                    .station(station)
+                    .eventType(item.eventType())
+                    .posX(item.posX())
+                    .posY(item.posY())
+                    .encoderLeft(item.encoderLeft())
+                    .encoderRight(item.encoderRight())
+                    .obstacleDistanceCm(item.obstacleDistanceCm())
+                    .speed(item.speed())
+                    .payload(enrichedPayload)
+                    .occurredAt(item.occurredAt())
+                    .receivedAt(now)
+                    .build());
+            accepted++;
+ 
+            if (delivery != null && !analysis.noiseSuspected()) {
+                if (item.eventType() == TelemetryEventType.OBSTACLE_STOP) {
+                    delivery.setDelaySeconds(delivery.getDelaySeconds() + 30);
+                    delivery.setUpdatedAt(now);
+                    deliveryRepository.save(delivery);
+                    notificationService.notifyUser(delivery.getRequester(), delivery,
+                            NotificationType.OBSTACLE_ALERT, "Перешкода на маршруті",
+                            "Робот " + robot.getName() + " зупинився перед перешкодою (ризик="
+                                    + analysis.obstacleRisk() + ").");
+                } else if (item.eventType() == TelemetryEventType.MARKER_LOST) {
+                    delivery.setDelaySeconds(delivery.getDelaySeconds() + 20);
+                    delivery.setUpdatedAt(now);
+                    deliveryRepository.save(delivery);
+                    notificationService.notifyUser(delivery.getRequester(), delivery,
+                            NotificationType.MARKER_LOST, "Втрачено візуальну мітку",
+                            "Робот " + robot.getName() + " тимчасово втратив ArUco/QR мітку.");
+                }
+            }
+        }
+        return new TelemetryBatchResponse(accepted, skipped);
+    }
+ 
+    @Transactional(readOnly = true)
+    public List<TelemetryLogResponse> getRobotTelemetry(UUID robotId, int limit) {
+        return telemetryRepository.findAllByRobotIdOrderByOccurredAtDesc(robotId, PageRequest.of(0, Math.min(limit, 200)))
+                .stream().map(TelemetryLogResponse::from).toList();
+    }
+ 
+    @Transactional(readOnly = true)
+    public List<TelemetryLogResponse> getDeliveryTelemetry(UUID deliveryId, int limit) {
+        return telemetryRepository.findAllByDeliveryRequestIdOrderByOccurredAtAsc(deliveryId, PageRequest.of(0, Math.min(limit, 200)))
+                .stream().map(TelemetryLogResponse::from).toList();
+    }
+}
+     Другим компонентом бізнес-логіки є алгоритм пріоритетної диспетчеризації черги заявок у сервісі DispatchSchedulerService та математична модель оцінювання стабільності рейсу (DeliveryStabilityAnalyticsService). Під час кожного циклу планування для всіх заявок у статусі QUEUED перераховується інтегральний рейтинг пріоритету S:
+S = w_base  + ? · t_wait  + 5.0 · max(0.0, 1.0 - m/m_max )(2.3)     де wbase і ? — базова вага пріоритету та бонус за кожну хвилину очікування з таблиці priority_rules; twait — тривалість перебування заявки в черзі (хв); m — маса вантажу (г); mmax — максимальна допустима маса для відповідного рівня пріоритету. Перед остаточним призначенням вільного робота зі статусом IDLE (заряд ? 20%) обчислюється індекс стабільності виконання доставки Idel за 100-бальною шкалою:
+I_del  = 40 · (1 - min(1, t_delay/300))  + 35 · (1 - min(1, (n_obs  + n_mark)/5))  + 25 ·  b/100(2.4)     де tdelay — накопичена затримка доставки (с); nobs і nmark — кількість підтверджених (не шумових) зупинок перед перешкодами та епізодів втрати візуальної мітки ArUco/QR у вікні останніх 20 записів телеметрії; b ? [0; 100] — рівень заряду призначеного робота. За значенням Idel система класифікує стан доставки (STABLE, MODERATE_DELAY, RISK_DEGRADATION або CRITICAL_INSTABILITY). У разі зниження Idel нижче 55,0 балів або перевищення затримки 120 с автоматично створюється завдання DelayExplanation і запускається асинхронний обробник LlmExplanationWorker.
+     Сервіс оцінювання стабільності доставки (DeliveryStabilityAnalyticsService.java):
+package com.ochkas.robotdelivery.service;
+ 
+import com.ochkas.robotdelivery.entity.DeliveryRequest;
+import com.ochkas.robotdelivery.entity.Robot;
+import com.ochkas.robotdelivery.entity.TelemetryLog;
+import com.ochkas.robotdelivery.entity.enums.TelemetryEventType;
+import org.springframework.stereotype.Service;
+ 
+import java.util.List;
+ 
+@Service
+public class DeliveryStabilityAnalyticsService {
+ 
+    public record StabilityMetrics(
+            int delaySeconds,
+            long obstacleStops,
+            long markerLostEvents,
+            int batteryPercent,
+            double stabilityIndex,
+            String stabilityClass,
+            boolean explanationRequired
+    ) {}
+ 
+    public StabilityMetrics evaluate(DeliveryRequest delivery, Robot robot, List<TelemetryLog> logs) {
+        int delaySec = Math.max(0, delivery.getDelaySeconds());
+        long obstacleStops = logs.stream()
+                .filter(e -> e.getEventType() == TelemetryEventType.OBSTACLE_STOP)
+                .filter(e -> !Boolean.TRUE.equals(e.getPayload() != null ? e.getPayload().get("noiseSuspected") : null))
+                .count();
+        long markerLost = logs.stream()
+                .filter(e -> e.getEventType() == TelemetryEventType.MARKER_LOST)
+                .count();
+        int battery = robot != null ? Math.max(0, Math.min(100, robot.getBatteryPercent())) : 100;
+ 
+        double delayComponent = (1.0 - Math.min(1.0, delaySec / 300.0)) * 40.0;
+        double incidentComponent = (1.0 - Math.min(1.0, (obstacleStops + markerLost) / 5.0)) * 35.0;
+        double batteryComponent = (battery / 100.0) * 25.0;
+ 
+        double index = Math.round((delayComponent + incidentComponent + batteryComponent) * 10.0) / 10.0;
+        String stabilityClass = classify(index);
+        boolean explanationRequired = (index < 55.0) || (delaySec >= 120);
+ 
+        return new StabilityMetrics(delaySec, obstacleStops, markerLost, battery,
+                index, stabilityClass, explanationRequired);
+    }
+ 
+    private String classify(double index) {
+        if (index >= 80.0) return "STABLE";
+        if (index >= 55.0) return "MODERATE_DELAY";
+        if (index >= 35.0) return "RISK_DEGRADATION";
+        return "CRITICAL_INSTABILITY";
+    }
+}
+     Оновлену логіку пріоритетного призначення заявок із кешуванням довжини черги в Redis та інтеграцією перевірки стабільності рейсу реалізовано у класі DispatchSchedulerService:
+     Оновлений планувальник диспетчеризації (DispatchSchedulerService.java):
+package com.ochkas.robotdelivery.service;
+ 
+import com.ochkas.robotdelivery.dto.response.DeliveryResponse;
+import com.ochkas.robotdelivery.entity.DelayExplanation;
+import com.ochkas.robotdelivery.entity.DeliveryRequest;
+import com.ochkas.robotdelivery.entity.PriorityRule;
+import com.ochkas.robotdelivery.entity.Robot;
+import com.ochkas.robotdelivery.entity.TelemetryLog;
+import com.ochkas.robotdelivery.entity.enums.DeliveryStatus;
+import com.ochkas.robotdelivery.entity.enums.ExplanationStatus;
+import com.ochkas.robotdelivery.entity.enums.NotificationType;
+import com.ochkas.robotdelivery.entity.enums.RequestPriority;
+import com.ochkas.robotdelivery.entity.enums.RobotStatus;
+import com.ochkas.robotdelivery.repository.DelayExplanationRepository;
+import com.ochkas.robotdelivery.repository.DeliveryRequestRepository;
+import com.ochkas.robotdelivery.repository.PriorityRuleRepository;
+import com.ochkas.robotdelivery.repository.RobotRepository;
+import com.ochkas.robotdelivery.repository.TelemetryLogRepository;
+import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+ 
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+ 
+@Service
+@RequiredArgsConstructor
+public class DispatchSchedulerService {
+ 
+    private final DeliveryRequestRepository deliveryRepository;
+    private final RobotRepository robotRepository;
+    private final PriorityRuleRepository priorityRuleRepository;
+    private final TelemetryLogRepository telemetryRepository;
+    private final DelayExplanationRepository explanationRepository;
+    private final DeliveryStabilityAnalyticsService stabilityAnalytics;
+    private final LlmExplanationWorker llmWorker;
+    private final NotificationService notificationService;
+    private final RedisStateCacheService cacheService;
+ 
+    @Value("${app.scheduler.min-battery-percent:20}")
+    private int minBatteryPercent;
+ 
+    @Scheduled(fixedDelayString = "${app.scheduler.interval-ms:30000}")
+    @Transactional
+    public void scheduledTick() {
+        dispatchNext();
+    }
+ 
+    public double calculateScore(DeliveryRequest d, Instant now) {
+        PriorityRule rule = priorityRuleRepository.findByPriority(d.getPriority()).orElse(null);
+        double baseWeight = rule != null ? rule.getBaseWeight() : defaultBaseWeight(d.getPriority());
+        double alpha = rule != null ? rule.getWaitBonusPerMinute() : defaultAlpha(d.getPriority());
+        double mMax = rule != null ? rule.getMaxWeightGrams() : 5000.0;
+        double waitMinutes = Math.max(0.0, Duration.between(d.getCreatedAt(), now).toSeconds() / 60.0);
+        double weightFactor = 5.0 * Math.max(0.0, 1.0 - (d.getItemWeightGrams() / mMax));
+        return Math.round((baseWeight + alpha * waitMinutes + weightFactor) * 100.0) / 100.0;
+    }
+ 
+    @Transactional
+    public Optional<DeliveryResponse> dispatchNext() {
+        List<DeliveryRequest> queued = deliveryRepository
+                .findAllByStatusOrderByComputedScoreDescCreatedAtAsc(DeliveryStatus.QUEUED);
+        if (queued.isEmpty()) {
+            cacheService.cacheQueueCount(0);
+            return Optional.empty();
+        }
+        Instant now = Instant.now();
+        for (DeliveryRequest req : queued) {
+            req.setComputedScore(calculateScore(req, now));
+        }
+        deliveryRepository.saveAll(queued);
+        queued.sort((a, b) -> Double.compare(b.getComputedScore(), a.getComputedScore()));
+ 
+        List<Robot> freeRobots = robotRepository
+                .findAllByStatusAndBatteryPercentGreaterThanEqualOrderByBatteryPercentDesc(
+                        RobotStatus.IDLE, minBatteryPercent);
+        if (freeRobots.isEmpty()) {
+            cacheService.cacheQueueCount(queued.size());
+            return Optional.empty();
+        }
+ 
+        DeliveryRequest top = queued.get(0);
+        Robot robot = freeRobots.get(0);
+        List<TelemetryLog> logs = telemetryRepository
+                .findAllByDeliveryRequestIdOrderByOccurredAtAsc(top.getId(), PageRequest.of(0, 20));
+        var metrics = stabilityAnalytics.evaluate(top, robot, logs);
+ 
+        top.setAssignedRobot(robot);
+        top.setStatus(DeliveryStatus.ASSIGNED);
+        top.setAssignedAt(now);
+        top.setUpdatedAt(now);
+        robot.setStatus(RobotStatus.ASSIGNED);
+ 
+        robotRepository.save(robot);
+        DeliveryRequest saved = deliveryRepository.save(top);
+        cacheService.cacheQueueCount(Math.max(0, queued.size() - 1));
+ 
+        if (metrics.explanationRequired()) {
+            DelayExplanation draft = explanationRepository.save(DelayExplanation.builder()
+                    .deliveryRequest(saved)
+                    .locale(saved.getRequester() != null && saved.getRequester().getLocale() != null
+                            ? saved.getRequester().getLocale() : "uk")
+                    .status(ExplanationStatus.PENDING)
+                    .provider("FALLBACK_RULES")
+                    .eventsWindowSize(logs.size())
+                    .createdAt(now)
+                    .build());
+            llmWorker.processAsync(draft.getId());
+        }
+ 
+        notificationService.notifyUser(saved.getRequester(), saved, NotificationType.ROBOT_ASSIGNED,
+                "Робота призначено",
+                "Робот " + robot.getName() + " вирушає за вашим вантажем (I_del="
+                        + metrics.stabilityIndex() + ", " + metrics.stabilityClass() + ").");
+        return Optional.of(DeliveryResponse.from(saved));
+    }
+ 
+    private double defaultBaseWeight(RequestPriority p) {
+        return switch (p) {
+            case LOW -> 10.0;
+            case NORMAL -> 25.0;
+            case HIGH -> 50.0;
+            case URGENT -> 100.0;
+        };
+    }
+ 
+    private double defaultAlpha(RequestPriority p) {
+        return switch (p) {
+            case LOW -> 0.5;
+            case NORMAL -> 1.0;
+            case HIGH -> 2.0;
+            case URGENT -> 3.0;
+        };
+    }
+}
+     2.3 Засоби адміністрування, локалізації та специфікація REST API
+     Для керування платформою, налаштування параметрів бізнес-логіки у реальному часі, резервного копіювання, керування сертифікатами X.509, дотримання вимог GDPR та аудиту операцій реалізовано підсистему адміністрування, доступну виключно ролі ROLE_ADMIN. Специфікацію нових та оновлених маршрутів REST API наведено у таблиці 2.1.
+Таблиця 2.1 – Специфікація нових та оновлених точок входу REST API (ЛБ3)
+МетодМаршрут (/api/v1/...)ПризначенняВхідні даніКоди відповідіPOST/telemetry/batchПакетне приймання телеметрії з фільтрацією шуму та ?sJSON: robotUid, batteryPercent, events[]200 OK, 404 Not FoundPOST/deliveries/dispatch-nextПріоритетне призначення заявки та розрахунок IdelHeader: Authorization: Bearer (ADMIN / DISPATCHER)200 OK, 204 No ContentGET/admin/statsОтримання зведеної статистики платформи й інцидентівHeader: Authorization: Bearer (ROLE_ADMIN)200 OK, 403 ForbiddenGET/admin/usersПерелік усіх зареєстрованих облікових записівHeader: Authorization: Bearer (ROLE_ADMIN)200 OK, 403 ForbiddenPATCH/admin/users/{id}/statusАктивація або блокування облікового записуPath: id (UUID); Query: active (boolean)200 OK, 404 Not FoundPATCH/admin/users/{id}/roleЗміна ролі доступу (USER / DISPATCHER / ADMIN)Path: id (UUID); Query: role (UserRole)200 OK, 404 Not FoundPOST/admin/users/{id}/anonymizeGDPR-анонімізація облікового запису адміністраторомPath: id (UUID); Header: Bearer (ROLE_ADMIN)200 OK, 404 Not FoundGET/admin/settingsПерегляд динамічних параметрів бізнес-логікиHeader: Authorization: Bearer (ROLE_ADMIN)200 OK, 403 ForbiddenPUT/admin/settings/{key}Оновлення системного параметра з аудитомPath: key; JSON: value, description200 OK, 400 Bad RequestGET/admin/exportЕкспорт налаштувань, правил, станцій і роботів у JSONHeader: Accept-Language, Bearer (ROLE_ADMIN)200 OK, 403 ForbiddenPOST/admin/importІмпорт конфігурації, правил і станцій із JSONJSON: settings, priorityRules, stations200 OK, 400 Bad RequestPOST/admin/backupsСтворення JSONB-знімка резервної копії системиQuery: label (опціонально)201 Created, 403 ForbiddenGET/admin/backupsСписок доступних резервних копійHeader: Authorization: Bearer (ROLE_ADMIN)200 OK, 403 ForbiddenPOST/admin/backups/{backupId}/restoreВідновлення параметрів і довідників зі знімкаPath: backupId (UUID)200 OK, 404 Not FoundPOST/admin/certificatesІмпорт і валідація X.509 сертифіката (PEM, SHA-256)JSON: alias, description, pemContent201 Created, 409 ConflictGET/admin/certificatesПерелік сертифікатів та стан їхнього строку діїHeader: Authorization: Bearer (ROLE_ADMIN)200 OK, 403 ForbiddenPATCH/admin/certificates/{id}/revokeВідкликання сертифіката безпекиPath: id (UUID)200 OK, 404 Not FoundGET/admin/audit-logsПерегляд журналу аудиту адмін- та GDPR-операційQuery: limit (1..200)200 OK, 403 Forbidden     Нижче наведено програмну реалізацію сервісу AdminService, сервісу системного адміністрування SystemAdminService, DTO експорту/імпорту, REST-контролера AdminController та локалізованого обробника винятків GlobalExceptionHandler (відповідають актуальним файлам у lab3-fixed-files.zip та robot-delivery-backend.zip):
+     Сервіс базового адміністрування користувачів і статистики (AdminService.java):
+package com.ochkas.robotdelivery.service;
+ 
+import com.ochkas.robotdelivery.config.ResourceNotFoundException;
+import com.ochkas.robotdelivery.dto.response.AdminStatsResponse;
+import com.ochkas.robotdelivery.dto.response.UserResponse;
+import com.ochkas.robotdelivery.entity.User;
+import com.ochkas.robotdelivery.entity.enums.DeliveryStatus;
+import com.ochkas.robotdelivery.entity.enums.TelemetryEventType;
+import com.ochkas.robotdelivery.entity.enums.UserRole;
+import com.ochkas.robotdelivery.repository.*;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+ 
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+ 
+@Service
+@RequiredArgsConstructor
+public class AdminService {
+ 
+    private final UserRepository userRepository;
+    private final RobotRepository robotRepository;
+    private final DeliveryRequestRepository deliveryRepository;
+    private final TelemetryLogRepository telemetryRepository;
+ 
+    @Transactional(readOnly = true)
+    public AdminStatsResponse stats() {
+        return new AdminStatsResponse(
+                userRepository.count(),
+                robotRepository.count(),
+                deliveryRepository.count(),
+                deliveryRepository.countByStatus(DeliveryStatus.QUEUED),
+                deliveryRepository.countByStatus(DeliveryStatus.DELIVERED),
+                telemetryRepository.countByEventType(TelemetryEventType.OBSTACLE_STOP),
+                telemetryRepository.countByEventType(TelemetryEventType.MARKER_LOST)
+        );
+    }
+ 
+    @Transactional(readOnly = true)
+    public List<UserResponse> listUsers() {
+        return userRepository.findAll().stream().map(UserResponse::from).toList();
+    }
+ 
+    @Transactional
+    public UserResponse updateStatus(UUID userId, boolean active) {
+        User u = userRepository.findById(userId)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + userId));
+        u.setActive(active);
+        u.setUpdatedAt(Instant.now());
+        return UserResponse.from(userRepository.save(u));
+    }
+ 
+    @Transactional
+    public UserResponse updateRole(UUID userId, UserRole role) {
+        User u = userRepository.findById(userId)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + userId));
+        u.setRole(role);
+        u.setUpdatedAt(Instant.now());
+        return UserResponse.from(userRepository.save(u));
+    }
+}
+     DTO експорту та імпорту конфігурації (SystemExportResponse.java, SystemImportRequest.java):
+package com.ochkas.robotdelivery.dto.response;
+ 
+import java.util.List;
+import java.util.Map;
+ 
+public record SystemExportResponse(
+        String schemaVersion,
+        String exportedAtUtc,
+        String exportedAtLocal,
+        long usersCount,
+        Map<String, String> settings,
+        List<Map<String, Object>> priorityRules,
+        List<Map<String, Object>> stations,
+        List<Map<String, Object>> robots
+) {}
+package com.ochkas.robotdelivery.dto.request;
+ 
+import java.util.List;
+import java.util.Map;
+ 
+public record SystemImportRequest(
+        Map<String, String> settings,
+        List<Map<String, Object>> priorityRules,
+        List<Map<String, Object>> stations
+) {}
+     Сервіс системного адміністрування, резервного копіювання та X.509 (SystemAdminService.java):
+package com.ochkas.robotdelivery.service;
+ 
+import com.ochkas.robotdelivery.config.ConflictException;
+import com.ochkas.robotdelivery.config.ResourceNotFoundException;
+import com.ochkas.robotdelivery.dto.request.CertificateImportRequest;
+import com.ochkas.robotdelivery.dto.request.SystemImportRequest;
+import com.ochkas.robotdelivery.dto.request.SystemSettingUpdateRequest;
+import com.ochkas.robotdelivery.dto.response.*;
+import com.ochkas.robotdelivery.entity.*;
+import com.ochkas.robotdelivery.entity.enums.RequestPriority;
+import com.ochkas.robotdelivery.entity.enums.RobotStatus;
+import com.ochkas.robotdelivery.repository.*;
+import com.ochkas.robotdelivery.security.SecurityUtils;
+import lombok.RequiredArgsConstructor;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+ 
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.time.Instant;
+import java.util.*;
+ 
+/**
+ * Функції адміністрування системи:
+ * - керування параметрами бізнес-логіки у реальному часі;
+ * - створення та відновлення резервних копій (JSONB snapshots);
+ * - експорт та імпорт налаштувань і довідкових даних;
+ * - керування сертифікатами X.509 (валідація, SHA-256 відбиток, відкликання);
+ * - журнал аудиту адміністративних операцій.
+ */
+@Service
+@RequiredArgsConstructor
+public class SystemAdminService {
+ 
+    private final SystemSettingRepository settingRepository;
+    private final SystemBackupRepository backupRepository;
+    private final SystemCertificateRepository certificateRepository;
+    private final AuditLogRepository auditLogRepository;
+    private final PriorityRuleRepository priorityRuleRepository;
+    private final StationRepository stationRepository;
+    private final RobotRepository robotRepository;
+    private final UserRepository userRepository;
+    private final I18nService i18nService;
+ 
+    @Transactional(readOnly = true)
+    public List<SystemSettingResponse> listSettings() {
+        return settingRepository.findAllByOrderBySettingKeyAsc()
+                .stream().map(SystemSettingResponse::from).toList();
+    }
+ 
+    @Transactional
+    public SystemSettingResponse updateSetting(String key, SystemSettingUpdateRequest req) {
+        User actor = SecurityUtils.currentUser();
+        Instant now = Instant.now();
+        SystemSetting setting = settingRepository.findById(key)
+                .orElse(SystemSetting.builder().settingKey(key).build());
+        setting.setSettingValue(req.value().trim());
+        if (req.description() != null) {
+            setting.setDescription(req.description().trim());
+        }
+        setting.setUpdatedBy(actor);
+        setting.setUpdatedAt(now);
+        SystemSetting saved = settingRepository.save(setting);
+        recordAudit(actor, "SETTING_UPDATED", "SYSTEM_SETTING", key, Map.of("value", saved.getSettingValue()));
+        return SystemSettingResponse.from(saved);
+    }
+ 
+    @Transactional(readOnly = true)
+    public SystemExportResponse exportSystem() {
+        User actor = SecurityUtils.currentUser();
+        Instant now = Instant.now();
+        String locale = i18nService.resolveLocale(actor.getLocale());
+        Map<String, Object> snap = buildSnapshot();
+ 
+        @SuppressWarnings("unchecked")
+        Map<String, String> settings = (Map<String, String>) snap.get("settings");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> rules = (List<Map<String, Object>>) snap.get("priorityRules");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> stations = (List<Map<String, Object>>) snap.get("stations");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> robots = (List<Map<String, Object>>) snap.get("robots");
+ 
+        return new SystemExportResponse(
+                "1.0",
+                i18nService.formatUtc(now),
+                i18nService.formatLocal(now, actor.getTimezone(), locale),
+                userRepository.count(),
+                settings,
+                rules,
+                stations,
+                robots
+        );
+    }
+ 
+    @Transactional
+    public Map<String, Integer> importSystem(SystemImportRequest req) {
+        User actor = SecurityUtils.currentUser();
+        int settingsCount = applySettings(req.settings(), actor);
+        int rulesCount = applyPriorityRules(req.priorityRules(), actor);
+        int stationsCount = applyStations(req.stations());
+ 
+        Map<String, Object> details = Map.of(
+                "settingsUpserted", settingsCount,
+                "priorityRulesUpserted", rulesCount,
+                "stationsUpserted", stationsCount
+        );
+        recordAudit(actor, "SYSTEM_IMPORTED", "SYSTEM", "config", details);
+        return Map.of(
+                "settingsUpserted", settingsCount,
+                "priorityRulesUpserted", rulesCount,
+                "stationsUpserted", stationsCount
+        );
+    }
+ 
+    @Transactional
+    public SystemBackupResponse createBackup(String label) {
+        User actor = SecurityUtils.currentUser();
+        Instant now = Instant.now();
+        String resolvedLabel = (label != null && !label.isBlank()) ? label.trim() : "backup-" + now;
+        SystemBackup backup = backupRepository.save(SystemBackup.builder()
+                .label(resolvedLabel)
+                .schemaVersion("1.0")
+                .snapshot(buildSnapshot())
+                .createdBy(actor)
+                .createdAt(now)
+                .build());
+        recordAudit(actor, "BACKUP_CREATED", "BACKUP", backup.getId().toString(),
+                Map.of("label", resolvedLabel));
+        return SystemBackupResponse.from(backup);
+    }
+ 
+    @Transactional(readOnly = true)
+    public List<SystemBackupResponse> listBackups() {
+        return backupRepository.findAllByOrderByCreatedAtDesc()
+                .stream().map(SystemBackupResponse::from).toList();
+    }
+ 
+    @Transactional
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> restoreBackup(UUID backupId) {
+        SystemBackup backup = backupRepository.findById(backupId)
+                .orElseThrow(() -> new ResourceNotFoundException("Backup not found: " + backupId));
+        User actor = SecurityUtils.currentUser();
+        Map<String, Object> snap = backup.getSnapshot();
+ 
+        Map<String, String> settings = snap.get("settings") instanceof Map<?, ?> m
+                ? convertToStringMap(m) : Map.of();
+        List<Map<String, Object>> rules = snap.get("priorityRules") instanceof List<?> l
+                ? (List<Map<String, Object>>) l : List.of();
+        List<Map<String, Object>> stations = snap.get("stations") instanceof List<?> l
+                ? (List<Map<String, Object>>) l : List.of();
+        List<Map<String, Object>> robots = snap.get("robots") instanceof List<?> l
+                ? (List<Map<String, Object>>) l : List.of();
+ 
+        int sCount = applySettings(settings, actor);
+        int rCount = applyPriorityRules(rules, actor);
+        int stCount = applyStations(stations);
+        int rbCount = applyRobots(robots);
+ 
+        Map<String, Object> result = Map.of(
+                "backupId", backupId.toString(),
+                "settingsRestored", sCount,
+                "priorityRulesRestored", rCount,
+                "stationsRestored", stCount,
+                "robotsRestored", rbCount
+        );
+        recordAudit(actor, "BACKUP_RESTORED", "BACKUP", backupId.toString(), result);
+        return result;
+    }
+ 
+    @Transactional
+    public CertificateResponse importCertificate(CertificateImportRequest req) {
+        if (certificateRepository.existsByAlias(req.alias().trim())) {
+            throw new ConflictException("Certificate alias already exists: " + req.alias());
+        }
+        try {
+            String normalizedPem = req.pemContent().replace("\\n", "\n").trim();
+            CertificateFactory factory = CertificateFactory.getInstance("X.509");
+            X509Certificate x509 = (X509Certificate) factory.generateCertificate(
+                    new ByteArrayInputStream(normalizedPem.getBytes(StandardCharsets.UTF_8)));
+ 
+            String fingerprint = sha256Hex(x509.getEncoded());
+            if (certificateRepository.existsByFingerprintSha256(fingerprint)) {
+                throw new ConflictException("Certificate with this fingerprint is already registered");
+            }
+ 
+            User actor = SecurityUtils.currentUser();
+            SystemCertificate entity = certificateRepository.save(SystemCertificate.builder()
+                    .alias(req.alias().trim())
+                    .description(req.description())
+                    .subjectDn(x509.getSubjectX500Principal().getName())
+                    .issuerDn(x509.getIssuerX500Principal().getName())
+                    .serialNumber(x509.getSerialNumber().toString(16).toUpperCase())
+                    .fingerprintSha256(fingerprint)
+                    .validFrom(x509.getNotBefore().toInstant())
+                    .validUntil(x509.getNotAfter().toInstant())
+                    .certificatePem(normalizedPem)
+                    .revoked(false)
+                    .uploadedBy(actor)
+                    .createdAt(Instant.now())
+                    .build());
+ 
+            recordAudit(actor, "CERTIFICATE_IMPORTED", "CERTIFICATE", entity.getId().toString(),
+                    Map.of("alias", entity.getAlias(), "fingerprint", fingerprint));
+            return CertificateResponse.from(entity);
+        } catch (ConflictException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new IllegalArgumentException("Invalid X.509 PEM certificate: " + ex.getMessage());
+        }
+    }
+ 
+    @Transactional(readOnly = true)
+    public List<CertificateResponse> listCertificates() {
+        return certificateRepository.findAllByOrderByValidUntilAsc()
+                .stream().map(CertificateResponse::from).toList();
+    }
+ 
+    @Transactional
+    public CertificateResponse revokeCertificate(UUID certId) {
+        SystemCertificate cert = certificateRepository.findById(certId)
+                .orElseThrow(() -> new ResourceNotFoundException("Certificate not found: " + certId));
+        cert.setRevoked(true);
+        cert.setRevokedAt(Instant.now());
+        SystemCertificate saved = certificateRepository.save(cert);
+        recordAudit(SecurityUtils.currentUser(), "CERTIFICATE_REVOKED", "CERTIFICATE",
+                certId.toString(), Map.of("alias", saved.getAlias()));
+        return CertificateResponse.from(saved);
+    }
+ 
+    @Transactional(readOnly = true)
+    public List<AuditLogResponse> listAuditLogs(int limit) {
+        return auditLogRepository.findAllByOrderByCreatedAtDesc(PageRequest.of(0, Math.min(Math.max(limit, 1), 200)))
+                .stream().map(AuditLogResponse::from).toList();
+    }
+ 
+    private Map<String, Object> buildSnapshot() {
+        Map<String, String> settings = new LinkedHashMap<>();
+        for (SystemSetting s : settingRepository.findAllByOrderBySettingKeyAsc()) {
+            settings.put(s.getSettingKey(), s.getSettingValue());
+        }
+ 
+        List<Map<String, Object>> rules = priorityRuleRepository.findAll().stream()
+                .map(r -> {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("code", r.getCode());
+                    m.put("name", r.getName());
+                    m.put("priority", r.getPriority().name());
+                    m.put("baseWeight", r.getBaseWeight());
+                    m.put("waitBonusPerMinute", r.getWaitBonusPerMinute());
+                    m.put("maxWeightGrams", r.getMaxWeightGrams());
+                    return m;
+                }).toList();
+ 
+        List<Map<String, Object>> stations = stationRepository.findAll().stream()
+                .map(st -> {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("code", st.getCode());
+                    m.put("name", st.getName());
+                    m.put("markerCode", st.getMarkerCode());
+                    m.put("floor", st.getFloor());
+                    m.put("mapX", st.getMapX());
+                    m.put("mapY", st.getMapY());
+                    m.put("chargingStation", st.isChargingStation());
+                    m.put("active", st.isActive());
+                    return m;
+                }).toList();
+ 
+        List<Map<String, Object>> robots = robotRepository.findAll().stream()
+                .map(rb -> {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("robotUid", rb.getRobotUid());
+                    m.put("name", rb.getName());
+                    m.put("status", rb.getStatus().name());
+                    m.put("batteryPercent", rb.getBatteryPercent());
+                    m.put("maxSpeed", rb.getMaxSpeed());
+                    m.put("localApiUrl", rb.getLocalApiUrl() != null ? rb.getLocalApiUrl() : "");
+                    m.put("currentStationCode", rb.getCurrentStation() != null ? rb.getCurrentStation().getCode() : "");
+                    return m;
+                }).toList();
+ 
+        Map<String, Object> snapshot = new LinkedHashMap<>();
+        snapshot.put("settings", settings);
+        snapshot.put("priorityRules", rules);
+        snapshot.put("stations", stations);
+        snapshot.put("robots", robots);
+        return snapshot;
+    }
+ 
+    private int applySettings(Map<String, String> settings, User actor) {
+        if (settings == null || settings.isEmpty()) return 0;
+        Instant now = Instant.now();
+        int count = 0;
+        for (Map.Entry<String, String> e : settings.entrySet()) {
+            SystemSetting s = settingRepository.findById(e.getKey())
+                    .orElse(SystemSetting.builder().settingKey(e.getKey()).build());
+            s.setSettingValue(String.valueOf(e.getValue()));
+            s.setUpdatedBy(actor);
+            s.setUpdatedAt(now);
+            settingRepository.save(s);
+            count++;
+        }
+        return count;
+    }
+ 
+    private int applyPriorityRules(List<Map<String, Object>> rules, User actor) {
+        if (rules == null || rules.isEmpty()) return 0;
+        Instant now = Instant.now();
+        int count = 0;
+        for (Map<String, Object> row : rules) {
+            RequestPriority priority = RequestPriority.valueOf(String.valueOf(row.get("priority")));
+            PriorityRule rule = priorityRuleRepository.findByPriority(priority)
+                    .orElse(PriorityRule.builder().priority(priority).build());
+            rule.setCode(String.valueOf(row.get("code")));
+            rule.setName(String.valueOf(row.get("name")));
+            rule.setBaseWeight(((Number) row.get("baseWeight")).doubleValue());
+            rule.setWaitBonusPerMinute(((Number) row.get("waitBonusPerMinute")).doubleValue());
+            rule.setMaxWeightGrams(((Number) row.get("maxWeightGrams")).intValue());
+            rule.setUpdatedBy(actor);
+            rule.setUpdatedAt(now);
+            priorityRuleRepository.save(rule);
+            count++;
+        }
+        return count;
+    }
+ 
+    private int applyStations(List<Map<String, Object>> stations) {
+        if (stations == null || stations.isEmpty()) return 0;
+        int count = 0;
+        for (Map<String, Object> row : stations) {
+            String code = String.valueOf(row.get("code"));
+            Station st = stationRepository.findByCode(code)
+                    .orElse(Station.builder().code(code).createdAt(Instant.now()).build());
+            st.setName(String.valueOf(row.get("name")));
+            st.setMarkerCode(String.valueOf(row.get("markerCode")));
+            st.setFloor(((Number) row.get("floor")).intValue());
+            st.setMapX(((Number) row.get("mapX")).doubleValue());
+            st.setMapY(((Number) row.get("mapY")).doubleValue());
+            st.setChargingStation(Boolean.parseBoolean(String.valueOf(row.get("chargingStation"))));
+            st.setActive(row.get("active") == null || Boolean.parseBoolean(String.valueOf(row.get("active"))));
+            stationRepository.save(st);
+            count++;
+        }
+        return count;
+    }
+ 
+    private int applyRobots(List<Map<String, Object>> robots) {
+        if (robots == null || robots.isEmpty()) return 0;
+        int count = 0;
+        for (Map<String, Object> row : robots) {
+            String uid = String.valueOf(row.get("robotUid"));
+            Robot rb = robotRepository.findByRobotUid(uid)
+                    .orElse(Robot.builder().robotUid(uid).createdAt(Instant.now()).build());
+            rb.setName(String.valueOf(row.get("name")));
+            rb.setStatus(RobotStatus.valueOf(String.valueOf(row.get("status"))));
+            rb.setBatteryPercent(((Number) row.get("batteryPercent")).intValue());
+            rb.setMaxSpeed(((Number) row.get("maxSpeed")).doubleValue());
+            String url = row.get("localApiUrl") != null ? String.valueOf(row.get("localApiUrl")) : "";
+            rb.setLocalApiUrl(url.isBlank() ? null : url);
+            String stCode = row.get("currentStationCode") != null ? String.valueOf(row.get("currentStationCode")) : "";
+            if (!stCode.isBlank()) {
+                stationRepository.findByCode(stCode).ifPresent(rb::setCurrentStation);
+            }
+            robotRepository.save(rb);
+            count++;
+        }
+        return count;
+    }
+ 
+    private Map<String, String> convertToStringMap(Map<?, ?> raw) {
+        Map<String, String> out = new LinkedHashMap<>();
+        raw.forEach((k, v) -> out.put(String.valueOf(k), String.valueOf(v)));
+        return out;
+    }
+ 
+    private void recordAudit(User actor, String action, String targetType, String targetId, Map<String, Object> details) {
+        auditLogRepository.save(AuditLog.builder()
+                .actorUser(actor)
+                .action(action)
+                .targetType(targetType)
+                .targetId(targetId)
+                .details(details)
+                .createdAt(Instant.now())
+                .build());
+    }
+ 
+    private String sha256Hex(byte[] data) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
+        } catch (Exception e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+}
+     REST-контролер адміністрування системи (AdminController.java):
+package com.ochkas.robotdelivery.controller;
+ 
+import com.ochkas.robotdelivery.dto.request.CertificateImportRequest;
+import com.ochkas.robotdelivery.dto.request.SystemImportRequest;
+import com.ochkas.robotdelivery.dto.request.SystemSettingUpdateRequest;
+import com.ochkas.robotdelivery.dto.response.*;
+import com.ochkas.robotdelivery.entity.enums.UserRole;
+import com.ochkas.robotdelivery.service.AdminService;
+import com.ochkas.robotdelivery.service.GdprService;
+import com.ochkas.robotdelivery.service.SystemAdminService;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.web.bind.annotation.*;
+ 
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+ 
+@RestController
+@RequestMapping("/api/v1/admin")
+@RequiredArgsConstructor
+@PreAuthorize("hasRole('ADMIN')")
+@Tag(name = "Адміністрування")
+public class AdminController {
+ 
+    private final AdminService adminService;
+    private final SystemAdminService systemAdminService;
+    private final GdprService gdprService;
+ 
+    @GetMapping("/stats")
+    @Operation(summary = "Зведена статистика платформи")
+    public ResponseEntity<AdminStatsResponse> stats() {
+        return ResponseEntity.ok(adminService.stats());
+    }
+ 
+    @GetMapping("/users")
+    @Operation(summary = "Перелік усіх облікових записів")
+    public ResponseEntity<List<UserResponse>> listUsers() {
+        return ResponseEntity.ok(adminService.listUsers());
+    }
+ 
+    @PatchMapping("/users/{id}/status")
+    @Operation(summary = "Активація / блокування користувача")
+    public ResponseEntity<UserResponse> updateStatus(
+            @PathVariable UUID id,
+            @RequestParam boolean active) {
+        return ResponseEntity.ok(adminService.updateStatus(id, active));
+    }
+ 
+    @PatchMapping("/users/{id}/role")
+    @Operation(summary = "Зміна ролі USER / DISPATCHER / ADMIN")
+    public ResponseEntity<UserResponse> updateRole(
+            @PathVariable UUID id,
+            @RequestParam UserRole role) {
+        return ResponseEntity.ok(adminService.updateRole(id, role));
+    }
+ 
+    @PostMapping("/users/{id}/anonymize")
+    @Operation(summary = "GDPR: анонімізація облікового запису адміністратором")
+    public ResponseEntity<UserResponse> anonymizeUser(@PathVariable UUID id) {
+        return ResponseEntity.ok(gdprService.anonymizeByAdmin(id));
+    }
+ 
+    @GetMapping("/settings")
+    @Operation(summary = "Отримати системні параметри бізнес-логіки")
+    public ResponseEntity<List<SystemSettingResponse>> settings() {
+        return ResponseEntity.ok(systemAdminService.listSettings());
+    }
+ 
+    @PutMapping("/settings/{key}")
+    @Operation(summary = "Оновити системний параметр бізнес-логіки")
+    public ResponseEntity<SystemSettingResponse> updateSetting(
+            @PathVariable String key,
+            @Valid @RequestBody SystemSettingUpdateRequest request) {
+        return ResponseEntity.ok(systemAdminService.updateSetting(key, request));
+    }
+ 
+    @GetMapping("/export")
+    @Operation(summary = "Експорт налаштувань, правил, станцій та роботів у JSON")
+    public ResponseEntity<SystemExportResponse> exportSystem() {
+        return ResponseEntity.ok(systemAdminService.exportSystem());
+    }
+ 
+    @PostMapping("/import")
+    @Operation(summary = "Імпорт налаштувань, правил пріоритету та станцій із JSON")
+    public ResponseEntity<Map<String, Integer>> importSystem(@RequestBody SystemImportRequest request) {
+        return ResponseEntity.ok(systemAdminService.importSystem(request));
+    }
+ 
+    @PostMapping("/backups")
+    @Operation(summary = "Створити резервну копію налаштувань і даних (JSONB snapshot)")
+    public ResponseEntity<SystemBackupResponse> createBackup(@RequestParam(required = false) String label) {
+        return ResponseEntity.status(HttpStatus.CREATED).body(systemAdminService.createBackup(label));
+    }
+ 
+    @GetMapping("/backups")
+    @Operation(summary = "Список доступних резервних копій")
+    public ResponseEntity<List<SystemBackupResponse>> listBackups() {
+        return ResponseEntity.ok(systemAdminService.listBackups());
+    }
+ 
+    @PostMapping("/backups/{backupId}/restore")
+    @Operation(summary = "Відновити налаштування та дані з резервної копії")
+    public ResponseEntity<Map<String, Object>> restoreBackup(@PathVariable UUID backupId) {
+        return ResponseEntity.ok(systemAdminService.restoreBackup(backupId));
+    }
+ 
+    @PostMapping("/certificates")
+    @Operation(summary = "Зареєструвати та перевірити X.509 сертифікат (PEM)")
+    public ResponseEntity<CertificateResponse> importCertificate(@Valid @RequestBody CertificateImportRequest request) {
+        return ResponseEntity.status(HttpStatus.CREATED).body(systemAdminService.importCertificate(request));
+    }
+ 
+    @GetMapping("/certificates")
+    @Operation(summary = "Перелік сертифікатів та стан їхнього строку дії")
+    public ResponseEntity<List<CertificateResponse>> listCertificates() {
+        return ResponseEntity.ok(systemAdminService.listCertificates());
+    }
+ 
+    @PatchMapping("/certificates/{id}/revoke")
+    @Operation(summary = "Відкликати сертифікат")
+    public ResponseEntity<CertificateResponse> revokeCertificate(@PathVariable UUID id) {
+        return ResponseEntity.ok(systemAdminService.revokeCertificate(id));
+    }
+ 
+    @GetMapping("/audit-logs")
+    @Operation(summary = "Журнал аудиту адміністративних та GDPR операцій")
+    public ResponseEntity<List<AuditLogResponse>> auditLogs(@RequestParam(defaultValue = "50") int limit) {
+        return ResponseEntity.ok(systemAdminService.listAuditLogs(limit));
+    }
+}
+     Локалізований глобальний обробник винятків (GlobalExceptionHandler.java):
+package com.ochkas.robotdelivery.config;
+ 
+import com.ochkas.robotdelivery.service.I18nService;
+import jakarta.servlet.http.HttpServletRequest;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.BadCredentialsException;
+import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+ 
+import java.time.Instant;
+import java.util.Map;
+ 
+@RestControllerAdvice
+@RequiredArgsConstructor
+@Slf4j
+public class GlobalExceptionHandler {
+ 
+    private final I18nService i18nService;
+ 
+    @ExceptionHandler(ResourceNotFoundException.class)
+    public ResponseEntity<Map<String, Object>> handleNotFound(ResourceNotFoundException ex) {
+        return build(HttpStatus.NOT_FOUND, ex.getMessage());
+    }
+ 
+    @ExceptionHandler(ConflictException.class)
+    public ResponseEntity<Map<String, Object>> handleConflict(ConflictException ex) {
+        return build(HttpStatus.CONFLICT, ex.getMessage());
+    }
+ 
+    @ExceptionHandler(IllegalArgumentException.class)
+    public ResponseEntity<Map<String, Object>> handleBadRequest(IllegalArgumentException ex) {
+        return build(HttpStatus.BAD_REQUEST, ex.getMessage());
+    }
+ 
+    @ExceptionHandler(IllegalStateException.class)
+    public ResponseEntity<Map<String, Object>> handleIllegalState(IllegalStateException ex) {
+        return build(HttpStatus.CONFLICT, ex.getMessage());
+    }
+ 
+    @ExceptionHandler(BadCredentialsException.class)
+    public ResponseEntity<Map<String, Object>> handleUnauthorized(BadCredentialsException ex) {
+        return build(HttpStatus.UNAUTHORIZED, ex.getMessage());
+    }
+ 
+    @ExceptionHandler(AccessDeniedException.class)
+    public ResponseEntity<Map<String, Object>> handleForbidden(HttpServletRequest req) {
+        String locale = i18nService.resolveLocale(req.getHeader("Accept-Language"));
+        return build(HttpStatus.FORBIDDEN, i18nService.msg("error.forbidden", locale));
+    }
+ 
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    public ResponseEntity<Map<String, Object>> handleValidation(
+            MethodArgumentNotValidException ex, HttpServletRequest req) {
+        String locale = i18nService.resolveLocale(req.getHeader("Accept-Language"));
+        String msg = ex.getBindingResult().getFieldErrors().stream()
+                .map(e -> e.getField() + ": " + e.getDefaultMessage())
+                .findFirst()
+                .orElse(i18nService.msg("error.validation", locale));
+        return build(HttpStatus.BAD_REQUEST, msg);
+    }
+ 
+    @ExceptionHandler(Exception.class)
+    public ResponseEntity<Map<String, Object>> handleUnexpected(Exception ex, HttpServletRequest req) {
+        log.error("Unhandled exception at {}: {}", req.getRequestURI(), ex.getMessage(), ex);
+        String locale = i18nService.resolveLocale(req.getHeader("Accept-Language"));
+        return build(HttpStatus.INTERNAL_SERVER_ERROR, i18nService.msg("error.internal", locale));
+    }
+ 
+    private ResponseEntity<Map<String, Object>> build(HttpStatus status, String message) {
+        return ResponseEntity.status(status).body(Map.of(
+                "timestamp", Instant.now().toString(),
+                "status", status.value(),
+                "error", status.getReasonPhrase(),
+                "message", message != null ? message : ""
+        ));
+    }
+}
+     2.4 UML-діаграма діяльності серверної частини
+     Для формалізації алгоритмів виконання бізнес-логіки побудовано UML-діаграму діяльності серверної частини програмної системи (рисунок 2.1). Діаграма розподілена на три доріжки відповідальності: шар контролерів та безпеки, шар сервісів бізнес-логіки та шар репозиторіїв із системами керування базами даних PostgreSQL і кешем Redis.
+     Перший потік виконання відображає етапи пакетної обробки телеметрії: автентифікацію за X-Robot-Api-Key або JWT, пошук робота й оновлення рівня заряду, перевірку ідемпотентності за трійкою (robot_id, occurred_at, event_type), розрахунок пройденої дистанції ?s та ризику Robs, автоматичне маркування хибних зупинок (noiseSuspected = true) без генерації фіктивного сповіщення OBSTACLE_ALERT і збереження збагаченого запису у PostgreSQL (JSONB) та Redis. Другий потік ілюструє диспетчеризацію черги заявок QUEUED, перевірку наявності вільного робота IDLE із зарядом ? 20%, обчислення рейтингу S та індексу стабільності Idel, запуск асинхронного LlmExplanationWorker за потреби та повернення відповіді клієнту.
+     
+
+
+Рисунок 2.1 – UML-діаграма діяльності обробки телеметрії та диспетчеризації доставки
+     2.5 UML-діаграма взаємодії серверної частини
+     Для деталізації послідовності обміну повідомленнями між програмними компонентами під час оброблення запитів розроблено UML-діаграму взаємодії (послідовності) серверної частини системи (рисунок 2.2). На діаграмі відображено лінії життя шести учасників: клієнта (робота або мобільного/веб-застосунку), фільтра автентифікації Jwt / Robot AuthFilter, REST-контролера, сервісів бізнес-логіки (TelemetryService і DispatchSchedulerService), компонентів аналітики й асинхронної обробки (TelemetrySignalAnalyzerService, DeliveryStabilityAnalyticsService та LlmExplanationWorker) і репозиторіїв PostgreSQL/Redis.
+     Комбінований фрагмент alt демонструє розгалуження потоку керування під час диспетчеризації черги залежно від наявності вільного робота зі статусом IDLE та рівнем заряду не менше 20%: за наявності робота обчислюються рейтинг S та індекс стабільності Idel, оновлюються стани DeliveryRequest і Robot у PostgreSQL та кеш Redis і, за умови Idel < 55, ініціюється асинхронне формування пояснення затримки; за відсутності вільних роботів або порожньої черги сервер повертає статус 204 No Content.
+
+Рисунок 2.2 – UML-діаграма взаємодії компонентів серверної частини системи
+3 ВИСНОВКИ
+     У ході виконання лабораторної роботи №3 спроєктовано та реалізовано бізнес-логіку й засоби адміністрування серверної частини програмної системи доставки предметів сервісним роботом усередині приміщення. Впроваджено математичну модель аналізу телеметричних сигналів для обчислення пройденої дистанції за енкодерами, оцінювання ризику зіткнення з перешкодами й фільтрації хибних спрацювань датчиків, а також удосконалено алгоритм пріоритетної диспетчеризації заявок із розрахунком інтегрального індексу стабільності рейсу та асинхронним запуском аналізу затримок.
+     Реалізовано комплекс адміністративних функцій для моніторингу статистики, керування статусами та ролями користувачів, GDPR-анонімізації, динамічного оновлення системних параметрів, створення та відновлення JSONB-резервних копій, експорту/імпорту конфігурації, валідації та відкликання X.509-сертифікатів і ведення журналу аудиту. Забезпечено підтримку інтернаціоналізації та локалізації повідомлень українською й англійською мовами через I18nService і GlobalExceptionHandler, а також визначено структуру UML-діаграм діяльності та взаємодії серверної частини системи.
+2
+
