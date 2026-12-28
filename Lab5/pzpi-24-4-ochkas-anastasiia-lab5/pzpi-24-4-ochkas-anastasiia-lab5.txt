@@ -1,0 +1,74 @@
+Міністерство освіти і науки України
+Харківський національний університет радіоелектроніки
+Факультет комп’ютерних наук
+Кафедра програмної інженерії
+ЗВІТ
+до лабораторної роботи №5
+з дисципліни «Аналіз та рефакторинг коду»
+
+
+Виконала: ст. гр. ПЗПІ-24-4
+Очкас Анастасія Кирилівна
+Перевірив: асистент кафедри ПІ
+Дашенков Дмитро Сергійович
+Харків 2026
+1 МЕТА РОБОТИ
+     Метою лабораторної роботи є локальне розгортання, перевірка працездатності та налаштування програмної системи доставки предметів сервісним роботом усередині приміщення (варіант 51), що складається із серверної частини (Java 21, Spring Boot 3.4.1, PostgreSQL 16, Redis 7, Flyway) та IoT-клієнта (ESP32 DevKitC v4, C++17, PlatformIO / Wokwi), а також демонстрація реалізованої бізнес-логіки (фільтрація телеметрії, пріоритетна диспетчеризація, оцінювання стабільності рейсу Idel, QR-передача вантажу, LLM-пояснення затримок), функцій адміністрування, налаштування IoT-пристрою та взаємодії клієнта із сервером.
+2 ХІД РОБОТИ
+     2.1 Склад та архітектура розгорнутої системи
+     Розгорнута програмна система побудована за клієнт-серверною архітектурою з оперативним кешуванням стану роботів і черги в Redis та автономною буферизацією подій телеметрії на стороні вбудованого пристрою. Основні компоненти системи наведено у таблиці 2.1.
+Таблиця 2.1 – Компоненти локально розгорнутої програмної системи
+КомпонентСтек / версіяПорт / інтерфейсПризначенняСУБДPostgreSQL 16-alpine (Docker, контейнер robot-delivery-postgres)localhost:5432Збереження користувачів, станцій, роботів, правил пріоритету, заявок, QR-передач, телеметрії (JSONB), пояснень і сповіщеньКеш-сховищеRedis 7-alpine (Docker, контейнер robot-delivery-redis)localhost:6379Оперативне кешування стану роботів (robot:state:{robotUid}, TTL 120 с) і кількості заявок у черзі (delivery:queue:count, TTL 5 хв)Серверна частинаJava 21, Spring Boot 3.4.1, Maven (com.ochkas:robot-delivery-backend:1.0.0)http://localhost:8080/api/v1REST API, Stateless JWT-авторизація та X-Robot-Api-Key, бізнес-логіка диспетчеризації й аналізу телеметрії, адмініструванняМіграції БДFlyway (flyway-core, flyway-database-postgresql)Автоматично під час стартуІніціалізація схеми (V1__init_schema.sql, 9 таблиць і 6 індексів) та початкових довідників (V2__seed_reference_data.sql) із перевіркою ddl-auto: validateДокументація APIspringdoc-openapi-starter-webmvc-ui 2.7.0/swagger-ui.html (/v3/api-docs)Інтерактивне тестування REST API з підтримкою схеми автентифікації bearerAuth (JWT)IoT-клієнтESP32 DevKitC v4, C++17, ArduinoJson ^7.2.0, PlatformIO / WokwiSerial CLI (115200 бод, LF) / HTTPЦифровий двійник бортового вузла (HC-SR04, LCD1602, потенціометри заряду/швидкості, кнопки, LED, зумер), опитування 50 Гц, edge-фільтрація, кільцевий буфер на 32 події, синхронізація телеметрії     2.2 Локальне розгортання бази даних, кешу та серверної частини
+     Локальне розгортання серверної частини robot-delivery-backend виконується у два кроки: спочатку піднімаються контейнери PostgreSQL 16-alpine і Redis 7-alpine за допомогою файлу docker-compose.yml, після чого запускається Spring Boot застосунок (RobotDeliveryApplication з анотаціями @EnableScheduling та @EnableAsync) через Maven або IntelliJ IDEA.
+Крок 1. Запуск контейнерів PostgreSQL 16 та Redis 7:
+cd robot-delivery-backend
+docker compose up -d
+docker compose ps
+     У файлі docker-compose.yml визначено два сервіси:
+– контейнер robot-delivery-postgres (postgres:16-alpine) із базою даних robot_delivery, користувачем postgres і паролем postgres, прокиданням порту 5432:5432 та томом збереження даних pgdata:/var/lib/postgresql/data;
+– контейнер robot-delivery-redis (redis:7-alpine) із прокиданням порту 6379:6379.
+Крок 2. Запуск серверної частини Spring Boot:
+# Через термінал (Maven)
+mvn spring-boot:run
+
+# Або через IntelliJ IDEA:
+# File -> Open -> pom.xml (JDK 21), запуск com.ochkas.robotdelivery.RobotDeliveryApplication
+     Під час запуску застосунок автоматично:
+– підключається до PostgreSQL через пул з’єднань HikariCP (maximum-pool-size: 10, minimum-idle: 2, connection-timeout: 20000);
+– встановлює часовий пояс JDBC у UTC (hibernate.jdbc.time_zone: UTC) та вимикає open-in-view (false);
+– виконує міграції Flyway (V1__init_schema.sql — 9 таблиць: users, stations, robots, priority_rules, delivery_requests, handovers, telemetry_logs, delay_explanations, system_notifications; V2__seed_reference_data.sql — 4 правила пріоритету RULE_LOW, RULE_NORMAL, RULE_HIGH, RULE_URGENT і 3 базові станції DOCK-1, LAB-101, OFFICE-102) та валідує схему (ddl-auto: validate);
+– підключається до Redis (REDIS_HOST, REDIS_PORT, таймаут 2000 мс); за тимчасової недоступності Redis сервіс RedisStateCacheService перехоплює виняток і записує попередження в лог без зупинки API.
+     Конфігурація параметрів у src/main/resources/application.yml підтримує перевизначення через змінні середовища із резервними локальними значеннями:
+– база даних і кеш: DB_URL, DB_USER, DB_PASSWORD, REDIS_HOST, REDIS_PORT;
+– безпека: JWT_SECRET (Base64-ключ HS256, jjwt 0.12.6, строк дії токена 86400000 мс), ROBOT_API_KEY (заголовок X-Robot-Api-Key для ролі ROLE_ROBOT);
+– планувальник, передача та LLM-пояснення: app.scheduler (enabled: true, інтервал 30000 мс, мінімальний заряд 20%), app.handover.qr-ttl-minutes: 15, LLM_ENABLED (за замовчуванням false, резервний режим FALLBACK_RULES), LLM_API_URL, LLM_API_KEY, LLM_MODEL (gpt-4o-mini, max-tokens: 250, window-size: 20).
+     Після старту сервер доступний за адресою http://localhost:8080, а інтерактивна документація OpenAPI (Swagger UI) — за адресою http://localhost:8080/swagger-ui.html.
+     2.3 Перевірка та налаштування IoT-клієнта ESP32
+     У цільовій архітектурі бортовим вузлом робота виступає Raspberry Pi із камерою для розпізнавання ArUco/QR-міток, а для відтворюваної симуляції й перевірки логіки нижнього рівня у середовищі PlatformIO + Wokwi реалізовано IoT-клієнт robot-delivery-iot на базі ESP32 DevKitC v4 (C++17, ArduinoJson ^7.2.0). Прошивка опитує датчики з частотою 50 Гц (LOOP_INTERVAL_MS = 20) і відтворює розрахункову модель ?s, Robs, noiseSuspected, EMA-фільтрації та індексу стабільності Idel із ЛБ3.
+     Перед запуском прошивки у симуляторі Wokwi (pio run -e esp32dev та команда Wokwi: Start Simulator за конфігураціями wokwi.toml і diagram.json) передбачено запуск автономних модульних тестів test/host_test.cpp:
+g++ -std=c++17 -Wall -Wextra -Werror test/host_test.cpp -o host_test && ./host_test
+     Набір host_test.cpp перевіряє 7 тестових груп:
+1. Одометрія ?s, розрахунок ризику зіткнення Robs та EMA-фільтрація відстані.
+2. Фільтрація шумових спрацювань датчика (noiseSuspected) і лічильники підтверджених затримок (OBSTACLE_STOP, MARKER_LOST).
+3. Обчислення індексу стабільності рейсу Idel, класифікація (STABLE, MODERATE_DELAY, RISK_DEGRADATION, CRITICAL_INSTABILITY) та умова запуску LLM-пояснення.
+4. Робота кільцевого буфера FIFO RingBuffer (ємність 32 події, без динамічної пам’яті), переповнення, peekBatch і видалення підтвердженого пакета.
+5. Неблокуючий скінченний автомат кнопок RobotButtonFsm (антидребезг, DOUBLE_CLICK, LONG_PRESS).
+6. Перерахунок одометрії руху та перетворення показів АЦП потенціометрів (заряд акумулятора й швидкість).
+7. Локалізація (uk/en), одиниці вимірювання (METRIC/IMPERIAL), форматування часу UTC ISO-8601 / локального часу та маскування секретів (maskSecret()).
+     Для взаємодії IoT-клієнта з локальним сервером через Wokwi необхідно розкоментувати блок [[net.forward]] у wokwi.toml (прокидання localhost:8080 ? target:8080) або скористатися тунелем (ngrok / cloudflared), після чого задати параметри через Serial CLI (115200 бод, LF):
+config set serverUrl http://host.wokwi.internal:8080/api/v1
+config set robotApiKey <ЗНАЧЕННЯ_ROBOT_API_KEY>
+config set stationEventType ARRIVED
+     Команда config set stationEventType ARRIVED є важливою для узгодження контракту з бекендом: у TelemetryEventType.java серверної частини визначено значення POSITION_UPDATE, OBSTACLE_STOP, MARKER_LOST, BATTERY_LOW, ARRIVED та ERROR, тоді як типове значення stationEventType у прошивці — STATION_ARRIVED. Усі налаштування проходять валідацію та зберігаються в енергонезалежній пам’яті NVS (простір імен robot_cfg). Для демонстрації режимів роботи у Serial CLI використовуються команди status, sim obstacle 35, sim noise 180 0.50, sim marker_lost, sim station ARUCO-ST-03, buffer, config show, lang en, units IMPERIAL, config set batchSize 8.
+     2.4 Основні програмні модулі та сценарії перевірки
+     Для комплексної перевірки розгорнутої системи використовуються інтерактивний інтерфейс Swagger UI (/swagger-ui.html), HTTP-клієнт (Postman / IntelliJ HTTP Client / curl) та команди Serial CLI IoT-клієнта. Перелік усіх 10 контролерів серверної частини наведено у таблиці 2.2.
+Таблиця 2.2 – Контролери REST API розгорнутої серверної частини
+КонтролерБазовий маршрутФункціональне призначенняAuthController/api/v1/authРеєстрація користувачів і вхід із видачею JWT (Bearer, HS256), перегляд та оновлення профілю, локалі й часового поясу (/me)StationController/api/v1/stationsПерегляд активних станцій, деталі станції, створення, редагування та деактивація маршрутних станцій із кодами міток ArUco/QRRobotController/api/v1/robotsСписок і деталі роботів, реєстрація нового робота (ROLE_ADMIN), оновлення статусу, заряду та поточної станції (DISPATCHER / ADMIN)PriorityRuleController/api/v1/priority-rulesПерегляд, створення й оновлення правил розрахунку пріоритету черги (базова вага, бонус за хвилину, макс. маса)DeliveryRequestController/api/v1/deliveriesСтворення, перегляд і скасування заявок, пріоритетна черга (/queue), перехід статусу (/advance), запуск планувальника (/dispatch-next)HandoverController/api/v1Генерація одноразового QR-токена передачі (/deliveries/{id}/handover/qr, SHA-256 геш, TTL 15 хв) та підтвердження отримання (/handovers/confirm)TelemetryController/api/v1/telemetryПакетна синхронізація телеметрії (/batch, доступ ROLE_ROBOT через X-Robot-Api-Key, DISPATCHER, ADMIN) з контролем ідемпотентності; журнали по роботу й рейсуDelayExplanationController/api/v1/deliveries/{id}/explanationsАсинхронний запуск (202 Accepted) і перегляд пояснень затримок (Accept-Language: uk/en, LlmExplanationWorker у режимі FALLBACK_RULES за замовчуванням)NotificationController/api/v1/notificationsПерегляд сповіщень поточного користувача та позначення їх прочитаними (PATCH /{id}/read)AdminController/api/v1/adminЗведена статистика, керування статусами й ролями користувачів; у розширеній версії ЛБ3 (16 маршрутів, ROLE_ADMIN) — також GDPR-анонімізація, динамічні системні параметри, експорт/імпорт JSON, JSONB-резервні копії, X.509-сертифікати та журнал аудиту     Типовий наскрізний сценарій демонстрації роботи системи:
+1. Реєстрація/вхід користувача (POST /api/v1/auth/register, POST /api/v1/auth/login) та перевірка доступних станцій (GET /api/v1/stations — DOCK-1, LAB-101, OFFICE-102).
+2. Створення облікового запису адміністратора/диспетчера, реєстрація сервісного робота (POST /api/v1/robots) та перевірка правил пріоритету (GET /api/v1/priority-rules).
+3. Створення заявки на доставку (POST /api/v1/deliveries), перегляд пріоритетної черги (GET /api/v1/deliveries/queue) та призначення робота планувальником (POST /api/v1/deliveries/dispatch-next) із перерахунком рейтингу computedScore.
+4. Надсилання пакета телеметрії з IoT-клієнта (POST /api/v1/telemetry/batch із заголовком X-Robot-Api-Key) — демонстрація ідемпотентності (accepted / skipped), фільтрації хибних зупинок датчика (noiseSuspected) та сповіщень OBSTACLE_ALERT / MARKER_LOST.
+5. Ініціювання асинхронного пояснення затримки (POST /api/v1/deliveries/{id}/explanations, статус 202 Accepted) та генерація/підтвердження одноразового QR-токена передачі (POST /api/v1/deliveries/{id}/handover/qr ? POST /api/v1/handovers/confirm).
+6. Перевірка адміністративних операцій (ROLE_ADMIN): GET /api/v1/admin/stats, керування користувачами, а після застосування модуля ЛБ3 — налаштування /settings, експорт/імпорт /export і /import, резервні копії /backups, сертифікати X.509 /certificates, GDPR-анонімізація та журнал /audit-logs.
+3 ВИСНОВКИ
+     У ході виконання лабораторної роботи №5 описано та підготовлено до локального розгортання, налаштування і демонстрації програмну систему доставки предметів сервісним роботом усередині приміщення (варіант 51). Інфраструктура серверної частини базується на контейнерах PostgreSQL 16-alpine та Redis 7-alpine, які піднімаються через Docker Compose, а серверний застосунок реалізовано на Java 21 і Spring Boot 3.4.1 з автоматичними міграціями Flyway (V1__init_schema.sql, V2__seed_reference_data.sql), Stateless JWT та X-Robot-Api-Key автентифікацією й інтерактивною документацією Swagger UI (/swagger-ui.html). На стороні вбудованого клієнта на базі ESP32 DevKitC v4 (C++17, PlatformIO / Wokwi) забезпечено автономну перевірку 7 груп модульних тестів, налаштування параметрів у NVS (robot_cfg), локалізацію (uk/en), маскування секретів та узгодження JSON-контракту синхронізації подій із REST API сервера.
