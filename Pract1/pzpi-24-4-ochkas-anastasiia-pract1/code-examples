@@ -1,2 +1,108 @@
-=========
-тргоотьлш
+// В.1 ОДИН СТИЛЬ У ВСЬОМУ ПРОЄКТІ
+class TelemetryAnalyzer {
+public:
+    void updateParameters(...);
+    SignalAnalysisResult analyze(...);
+
+private:
+    double safeDistanceCm_;
+    double minNoiseSpeedMps_;
+};
+
+// В.2 ТИПИ ТА ПЕРЕВІРКА МЕЖ
+enum class ButtonAction : uint8_t {
+    NONE,
+    SINGLE_CLICK,
+    DOUBLE_CLICK,
+    LONG_PRESS
+};
+
+int clamped = std::clamp(rawValue, 0, 4095);
+
+// В.3 ПЕРЕВІРКА ПАРАМЕТРІВ НА ВХОДІ
+wheelTickMeters_ =
+    std::clamp(wheelTickMeters, 0.0001, 0.1);
+safeDistanceCm_ =
+    std::clamp(safeDistanceCm, 10.0, 400.0);
+maxValidObstacleCm_ =
+    std::clamp(maxValidObstacleCm,
+               safeDistanceCm_, 500.0);
+emaAlpha_ =
+    std::clamp(emaAlpha, 0.05, 1.0);
+
+// В.4 ПЕРЕДАВАННЯ ДАНИХ БЕЗ ЗАЙВОГО КОПІЮВАННЯ
+template <typename T, std::size_t Capacity>
+class RingBuffer {
+public:
+    bool push(const T& item) {
+        bool overflowed = (count_ == Capacity);
+        buffer_[head_] = item;
+        head_ = (head_ + 1) % Capacity;
+        if (overflowed) {
+            tail_ = (tail_ + 1) % Capacity;
+            droppedCount_++;
+        } else {
+            count_++;
+        }
+        return overflowed;
+    }
+};
+
+// В.5 ДО РЕФАКТОРИНГУ: ВИЯВЛЕННЯ ШУМОВОЇ ЗУПИНКИ
+bool invalidDistanceSpike =
+    (rawDistanceCm <= 0.0) ||
+    (rawDistanceCm > maxValidObstacleCm_);
+bool falseStopAtHighSpeed =
+    (rawDistanceCm > safeDistanceCm_) &&
+    (speedMps > minNoiseSpeedMps_);
+bool noiseSuspected =
+    (eventType == TelemetryEventType::OBSTACLE_STOP) &&
+    (invalidDistanceSpike || falseStopAtHighSpeed);
+
+// В.6 ПІСЛЯ РЕФАКТОРИНГУ: ВИДІЛЕННЯ МЕТОДУ
+bool noiseSuspected =
+    isNoiseSuspected(eventType, rawDistanceCm, speedMps);
+
+bool isNoiseSuspected(
+    TelemetryEventType eventType, double rawDistanceCm,
+    double speedMps) const {
+  const bool invalidDistance =
+      rawDistanceCm <= 0.0 ||
+      rawDistanceCm > maxValidObstacleCm_;
+  const bool stopAtHighSpeed =
+      rawDistanceCm > safeDistanceCm_ &&
+      speedMps > minNoiseSpeedMps_;
+  return eventType == TelemetryEventType::OBSTACLE_STOP &&
+         (invalidDistance || stopAtHighSpeed);
+}
+
+// В.7 РЕФАКТОРИНГ: ІМЕНОВАНІ КОНСТАНТИ
+constexpr double maxDelaySeconds = 300.0;
+constexpr double maxEvents = 5.0;
+constexpr double maxBatteryPercent = 100.0;
+constexpr double delayWeight = 40.0;
+constexpr double incidentWeight = 35.0;
+constexpr double batteryWeight = 25.0;
+
+double delayComponent =
+    (1.0 - std::min(1.0, clampedDelay / maxDelaySeconds))
+    * delayWeight;
+double incidentComponent =
+    (1.0 - std::min(1.0,
+        static_cast<double>(obstacleStops + markerLost) / maxEvents))
+    * incidentWeight;
+double batteryComponent =
+    (static_cast<double>(clampedBat) / maxBatteryPercent)
+    * batteryWeight;
+
+// РЕФАКТОРИНГ: ПОЯСНЮВАЛЬНА ЗМІННА
+const bool longPressReached =
+    result == ButtonAction::NONE && stableState_ &&
+    !longReported_ &&
+    (nowMs - pressStartMs_) >= longPressMs_;
+
+if (longPressReached) {
+    longReported_ = true;
+    waitingSecondClick_ = false;
+    result = ButtonAction::LONG_PRESS;
+}
