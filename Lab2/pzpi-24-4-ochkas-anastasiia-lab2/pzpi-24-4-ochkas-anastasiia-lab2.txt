@@ -1,0 +1,317 @@
+Міністерство освіти і науки України
+Харківський національний університет радіоелектроніки
+Факультет комп’ютерних наук
+Кафедра програмної інженерії
+
+
+ЗВІТ
+до лабораторної роботи №2
+з дисципліни «Аналіз та рефакторинг коду»
+
+
+
+
+
+
+Виконала: ст. гр. ПЗПІ-24-4
+Очкас Анастасія Кирилівна
+Перевірив: асистент кафедри ПІ
+Дашенков Дмитро Сергійович
+
+
+
+
+Харків 2026
+1 МЕТА РОБОТИ
+Метою лабораторної роботи є проєктування архітектури серверної частини програмної системи доставки невеликих предметів сервісним роботом усередині приміщення, розробка UML-діаграми прецедентів, проєктування концептуальної та фізичної моделей бази даних, реалізація прикладного програмного інтерфейсу та налаштування взаємодії серверної частини із системою керування базами даних засобами об’єктно-реляційного відображення.
+2 ХІД РОБОТИ
+2.1 Опис інженерних рішень
+Серверну частину програмної системи реалізовано мовою програмування Java 21 із використанням фреймворку Spring Boot 3.4.1, реляційної СУБД PostgreSQL 16 та допоміжного сховища Redis 7. Взаємодія між компонентами побудована за клієнт-серверною архітектурою:
+1. Бортовий модуль робота (Raspberry Pi, Python) фіксує положення за візуальними мітками ArUco/QR, показники енкодерів, зупинки перед перешкодами та втрату міток, накопичує події у локальному буфері та пакетно передає їх на сервер протоколом HTTPS у форматі JSON із заголовком X-Robot-Api-Key.
+2. Мобільний застосунок Android (Kotlin) та вебпанель диспетчера (React.js + TailwindCSS) взаємодіють із сервером через REST API, забезпечуючи створення та скасування заявок, підтвердження отримання за одноразовим QR-кодом, керування чергою і схемою станцій маршруту, налаштування правил пріоритету та перегляд сповіщень (uk/en).
+3. Сервіс мовної моделі (OpenAI-сумісний REST API або детермінований резервний аналізатор FALLBACK_RULES) підключається асинхронно для формування стислих пояснень затримок за вікном до 20 подій журналу (до 250 токенів у відповіді).
+Внутрішню структуру бекенду поділено на п’ять логічних шарів:
+? Контролер приймає HTTP-запити (/api/v1/...), виконує валідацію вхідних DTO-моделей (Java record) через Jakarta Validation та повертає JSON-відповіді (документація OpenAPI 3 / Swagger UI).
+? Шар безпеки реалізує автентифікацію без збереження стану на основі токенів JWT (HMAC-SHA256, jjwt 0.12.6), гешування паролів BCrypt, розмежування прав доступу за ролями USER, DISPATCHER і ADMIN, а також окрему перевірку ключа X-Robot-Api-Key для телеметрії робота.
+? Сервіс виконує керування станціями, роботами й заявками, генерацію та атомарну перевірку одноразових QR-токенів передачі (SHA-256, термін дії 15 хвилин), ідемпотентне приймання пакетів телеметрії, розсилання локалізованих сповіщень та асинхронне формування LLM-пояснень затримок (LlmExplanationWorker).
+? Репозиторій забезпечує зв’язок об’єктної моделі Java з реляційними таблицями PostgreSQL 16 через Spring Data JPA (Hibernate 6) і пул з’єднань HikariCP, а також кешування оперативного стану роботів і лічильника черги в Redis 7 із безпечним резервним режимом (fallback).
+? Планувальник (DispatchSchedulerService) періодично перераховує динамічний пріоритет заявок у черзі за формулою S = W_base(p) + ?_p * t_wait + 5.0 * max(0, 1 - m / m_max) (де W_base(p) — базова вага пріоритету LOW=10, NORMAL=25, HIGH=50, URGENT=100; ?_p — бонус за хвилину очікування 0.5 / 1.0 / 2.0 / 3.0; t_wait — тривалість очікування у хвилинах; m — маса предмета до m_max = 5000 г) та призначає заявку з найвищим балом вільному роботу (IDLE) із достатнім зарядом акумулятора.
+2.2 UML-діаграма прецедентів
+Для формалізації функціональних вимог до серверної частини розроблено UML-діаграму прецедентів. Вона визначає взаємодію п’яти акторів із системою:
+? Користувач - реєструється та входить у систему, створює й скасовує власні заявки на доставку, генерує та сканує одноразовий QR-код передачі, переглядає сповіщення про перешкоди та статус рейсу.
+? Диспетчер - керує чергою заявок і схемою станцій маршруту, налаштовує правила пріоритету доставки, запускає розподіл планувальника та ініціює асинхронне LLM-пояснення затримок.
+? Робот (Raspberry Pi) - виконує пакетну синхронізацію телеметрії положення, показників енкодерів, зупинок перед перешкодами та втрати візуальних міток.
+? Планувальник / LLM API - автоматично розподіляє заявки з черги за пріоритетом та формує асинхронні пояснення затримок за журналом подій.
+? Адміністратор - переглядає статистику рейсів та інцидентів, керує ролями та статусом активності облікових записів.
+
+2.3 Опис бази даних
+Для надійного збереження даних обрано реляційну СУБД PostgreSQL 16. Схему бази даних приведено до третьої нормальної форми, вона складається з 9 таблиць:
+? users - облікові записи користувачів (пошта, геш пароля BCrypt, ім’я, роль, локаль uk/en, часовий пояс, статус активності);
+? stations - довідник станцій маршруту (унікальний код, назва, візуальний маркер ArUco/QR, поверх, координати map_x/map_y, ознака зарядної станції);
+? robots - зареєстровані сервісні роботи (унікальний апаратний ідентифікатор robot_uid, назва, статус, поточна станція, заряд 0–100%, обмеження швидкості, URL локального API);
+? priority_rules - правила пріоритету черги (код, назва, клас пріоритету, базова вага, бонус за хвилину очікування, максимальна маса вантажу);
+? delivery_requests - заявки на доставку (відправник, отримувач, призначений робот, станції відправлення й призначення, опис, маса 1–5000 г, пріоритет, обчислений рейтинг computed_score, статус, затримка в секундах);
+? handovers - одноразові QR-підтвердження передачі (SHA-256 геш токена, 6-символьний hint, статус, термін дії, користувач та час підтвердження);
+? telemetry_logs - журнал подій телеметрії робота (тип події, координати, показники енкодерів, відстань до перешкоди, швидкість, додаткові дані payload у форматі JSONB, часові мітки);
+? delay_explanations - історія асинхронних LLM-пояснень затримок (локаль, статус, провайдер, обсяг вікна подій, текст пояснення, код першопричини, лічильники токенів);
+? system_notifications - сповіщення користувачів і диспетчерів про призначення робота, перешкоди, втрату мітки, готовність до QR-передачі та завершення пояснення.
+Додатково використовується Redis 7 для кешування оперативного стану роботів (ключі robot:state:{robotUid}, TTL = 120 с) та актуальної кількості заявок у черзі (delivery:queue:count). Версіонування та автоматичне розгортання структури таблиць, індексів і зовнішніх ключів реалізовано за допомогою міграцій Flyway (V1__init_schema.sql, V2__seed_reference_data.sql).
+2.4 ER-діаграма
+Концептуальна модель даних відображає сутності предметної області та зв’язки між ними:
+? таблиця users має зв’язок один-до-багатьох (1:N) із таблицями delivery_requests (відправник та опціонально отримувач), system_notifications, priority_rules (хто оновив) та handovers (хто підтвердив);
+? таблиця stations має зв’язок один-до-багатьох (1:N) із таблицями robots (поточна станція), telemetry_logs та delivery_requests (станції відправлення і призначення);
+? таблиця robots має зв’язок один-до-багатьох (1:N) із таблицями delivery_requests та telemetry_logs;
+? таблиця priority_rules концептуально пов’язана як один-до-багатьох (1:N) із таблицею delivery_requests (через клас пріоритету request_priority / priority);
+? таблиця delivery_requests має опціональний зв’язок (1:0..1) із таблицею handovers та зв’язок один-до-багатьох (1:N) із таблицями telemetry_logs, delay_explanations і system_notifications.
+
+2.5 Специфікація REST API та приклади коду
+Прикладний програмний інтерфейс серверної частини побудовано за стилем REST із базовим префіксом /api/v1 та обміном даними у форматі JSON. Захищені маршрути вимагають передачі токена в заголовку Authorization: Bearer <JWT> (або X-Robot-Api-Key для пакетної телеметрії від Raspberry Pi). Локалізація повідомлень визначається заголовком Accept-Language (uk / en). Інтерактивна специфікація API автоматично генерується за стандартом OpenAPI 3.0. Перелік точок входу наведено в таблиці.
+МетодМаршрут (/api/v1/...)ПризначенняВхідні даніКоди відповідіPOST/auth/registerРеєстрація користувача та видача JWT (Public)JSON: дані реєстрації201 Created, 409 ConflictPOST/auth/loginВхід у систему та отримання JWT (Public)JSON: email, password200 OK, 401 UnauthorizedGET / PUT/auth/meПерегляд і оновлення профілю, локалі й TZ (Auth)Заголовок Authorization: Bearer; JSON (PUT)200 OK, 400 Bad RequestGET/stationsСписок активних станцій маршруту (Auth)Заголовок Authorization: Bearer200 OKGET/stations/{id}Деталі конкретної станції (Auth)Path: id (UUID)200 OK, 404 Not FoundPOST / PUT/stations, /stations/{id}Створення та оновлення станцій (DISP / ADMIN)Path: id (PUT); JSON: дані станції201 Created / 200 OK, 409 ConflictDELETE/stations/{id}Деактивація станції (ADMIN)Path: id (UUID)204 No Content, 404 Not FoundGET/robots, /robots/{id}Список роботів та поточний стан/заряд (Auth)Path: id (UUID, опц.)200 OK, 404 Not FoundPOST/robotsРеєстрація нового робота Raspberry Pi (ADMIN)JSON: дані робота201 Created, 409 ConflictPATCH/robots/{id}/statusОновлення статусу, батареї, станції (DISP / ADMIN)Path: id (UUID); JSON: статус, батарея, станція200 OK, 404 Not FoundPOST/deliveriesСтворення заявки на доставку (Auth)JSON: дані заявки201 Created, 400 Bad RequestGET/deliveriesСписок заявок із фільтрацією (Auth)Query: status (опц.), mineOnly (boolean)200 OKGET/deliveries/queueПріоритетна черга диспетчера (DISP / ADMIN)Заголовок Authorization: Bearer200 OKGET/deliveries/{id}Деталі конкретної заявки (Auth)Path: id (UUID)200 OK, 404 Not FoundPATCH/deliveries/{id}/cancelСкасування заявки та звільнення робота (Auth)Path: id (UUID)200 OK, 400 Bad RequestPOST/deliveries/{id}/advanceПереведення рейсу на наступний статус (DISP / ADMIN)Path: id (UUID); Query: status (DeliveryStatus)200 OK, 404 Not FoundPOST/deliveries/dispatch-nextРучний запуск планувальника черги (DISP / ADMIN)Заголовок Authorization: Bearer200 OK, 204 No ContentGET/priority-rulesПерелік правил пріоритету (DISP / ADMIN)Заголовок Authorization: Bearer200 OKPOST / PUT/priority-rules, /priority-rules/{id}Створення / оновлення ваг пріоритету (ADMIN / DISP)Path: id (PUT); JSON: параметри правила201 Created / 200 OKPOST/deliveries/{id}/handover/qrГенерація одноразового QR-токена передачі (Auth)Path: id (UUID)201 Created, 400 Bad RequestPOST/handovers/confirmПідтвердження отримання за QR-токеном (Auth)JSON: QR-токен200 OK, 400 Bad RequestPOST/telemetry/batchІдемпотентний пакет телеметрії/перешкод (ROBOT / DISP / ADMIN)X-Robot-Api-Key / Bearer; JSON: пакет подій200 OK, 404 Not FoundGET/telemetry/robots/{robotId}Історія телеметрії робота (Auth)Path: robotId (UUID); Query: limit (за замовч. 50)200 OKGET/telemetry/deliveries/{deliveryId}Журнал подій конкретного рейсу (Auth)Path: deliveryId (UUID); Query: limit (за замовч. 50)200 OKPOST/deliveries/{id}/explanationsАсинхронний запуск LLM-пояснення (Auth)Path: id (UUID)202 AcceptedGET/deliveries/{id}/explanationsПерегляд пояснень затримок рейсу (Auth)Path: id (UUID)200 OKGET/notificationsСповіщення поточного користувача (Auth)Заголовок Authorization: Bearer200 OKPATCH/notifications/{id}/readПозначити сповіщення прочитаним (Auth)Path: id (UUID)200 OK, 404 Not FoundGET/admin/statsЗведена статистика платформи (ADMIN)Заголовок Authorization: Bearer200 OKGET/admin/usersПерелік усіх облікових записів (ADMIN)Заголовок Authorization: Bearer200 OKPATCH/admin/users/{id}/statusАктивація / блокування користувача (ADMIN)Path: id (UUID); JSON/Query: статус200 OK, 400 Bad RequestPATCH/admin/users/{id}/roleЗміна ролі USER/DISPATCHER/ADMIN (ADMIN)Path: id (UUID); JSON/Query: роль200 OK, 404 Not FoundНижче наведено приклади програмної реалізації REST-контролерів для обробки заявок на доставку та приймання телеметрії й подій перешкод.
+REST-контролер заявок на доставку:
+package com.ochkas.robotdelivery.controller;
+
+import com.ochkas.robotdelivery.dto.request.CreateDeliveryRequest;
+import com.ochkas.robotdelivery.dto.response.DeliveryResponse;
+import com.ochkas.robotdelivery.entity.enums.DeliveryStatus;
+import com.ochkas.robotdelivery.service.DeliveryRequestService;
+import com.ochkas.robotdelivery.service.DispatchSchedulerService;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+import java.util.UUID;
+
+@RestController
+@RequestMapping("/api/v1/deliveries")
+@RequiredArgsConstructor
+@Tag(name = "Заявки на доставку та черга")
+public class DeliveryRequestController {
+
+    private final DeliveryRequestService deliveryService;
+    private final DispatchSchedulerService schedulerService;
+
+    @PostMapping
+    @Operation(summary = "Створити заявку на доставку")
+    public ResponseEntity<DeliveryResponse> create(@Valid @RequestBody CreateDeliveryRequest request) {
+        return ResponseEntity.status(HttpStatus.CREATED).body(deliveryService.create(request));
+    }
+
+    @GetMapping
+    @Operation(summary = "Отримати список заявок")
+    public ResponseEntity<List<DeliveryResponse>> list(
+            @RequestParam(required = false) DeliveryStatus status,
+            @RequestParam(defaultValue = "false") boolean mineOnly) {
+        return ResponseEntity.ok(deliveryService.list(status, mineOnly));
+    }
+
+    @GetMapping("/queue")
+    @PreAuthorize("hasAnyRole('DISPATCHER', 'ADMIN')")
+    @Operation(summary = "Отримати пріоритетну чергу диспетчера")
+    public ResponseEntity<List<DeliveryResponse>> queue() {
+        return ResponseEntity.ok(deliveryService.getQueue());
+    }
+
+    @GetMapping("/{id}")
+    @Operation(summary = "Деталі заявки")
+    public ResponseEntity<DeliveryResponse> getById(@PathVariable UUID id) {
+        return ResponseEntity.ok(deliveryService.getById(id));
+    }
+
+    @PatchMapping("/{id}/cancel")
+    @Operation(summary = "Скасувати заявку")
+    public ResponseEntity<DeliveryResponse> cancel(@PathVariable UUID id) {
+        return ResponseEntity.ok(deliveryService.cancel(id));
+    }
+
+    @PostMapping("/{id}/advance")
+    @PreAuthorize("hasAnyRole('DISPATCHER', 'ADMIN')")
+    @Operation(summary = "Перевести рейс у наступний статус")
+    public ResponseEntity<DeliveryResponse> advance(
+            @PathVariable UUID id,
+            @RequestParam DeliveryStatus status) {
+        return ResponseEntity.ok(deliveryService.advanceStatus(id, status));
+    }
+
+    @PostMapping("/dispatch-next")
+    @PreAuthorize("hasAnyRole('DISPATCHER', 'ADMIN')")
+    @Operation(summary = "Запустити планувальник та призначити наступну заявку")
+    public ResponseEntity<DeliveryResponse> dispatchNext() {
+        return schedulerService.dispatchNext()
+                .map(ResponseEntity::ok)
+                .orElseGet(() -> ResponseEntity.noContent().build());
+    }
+}
+REST-контролер телеметрії та перешкод:
+package com.ochkas.robotdelivery.controller;
+
+import com.ochkas.robotdelivery.dto.request.TelemetryBatchRequest;
+import com.ochkas.robotdelivery.dto.response.TelemetryBatchResponse;
+import com.ochkas.robotdelivery.dto.response.TelemetryLogResponse;
+import com.ochkas.robotdelivery.service.TelemetryService;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+import java.util.UUID;
+
+@RestController
+@RequestMapping("/api/v1/telemetry")
+@RequiredArgsConstructor
+@Tag(name = "Телеметрія та події перешкод")
+public class TelemetryController {
+
+    private final TelemetryService telemetryService;
+
+    @PostMapping("/batch")
+    @Operation(summary = "Пакетна синхронізація телеметрії та буфера Raspberry Pi")
+    public ResponseEntity<TelemetryBatchResponse> ingestBatch(@Valid @RequestBody TelemetryBatchRequest request) {
+        return ResponseEntity.ok(telemetryService.ingestBatch(request));
+    }
+
+    @GetMapping("/robots/{robotId}")
+    @Operation(summary = "Останні події телеметрії робота")
+    public ResponseEntity<List<TelemetryLogResponse>> robotTelemetry(
+            @PathVariable UUID robotId,
+            @RequestParam(defaultValue = "50") int limit) {
+        return ResponseEntity.ok(telemetryService.getRobotTelemetry(robotId, limit));
+    }
+
+    @GetMapping("/deliveries/{deliveryId}")
+    @Operation(summary = "Журнал подій конкретного рейсу")
+    public ResponseEntity<List<TelemetryLogResponse>> deliveryTelemetry(
+            @PathVariable UUID deliveryId,
+            @RequestParam(defaultValue = "50") int limit) {
+        return ResponseEntity.ok(telemetryService.getDeliveryTelemetry(deliveryId, limit));
+    }
+}
+2.6 Зв’язок сервера з базою даних та приклади коду репозиторіїв
+Взаємодія серверної частини з СУБД PostgreSQL 16 реалізована засобами об’єктно-реляційного відображення на основі Spring Data JPA та провайдера Hibernate 6. Підключення до бази даних налаштовується через пул з’єднань HikariCP у файлі конфігурації application.yml, а цілісність схеми під час запуску перевіряється за допомогою міграцій Flyway та параметра spring.jpa.hibernate.ddl-auto=validate. Додатково оперативний стан роботів і лічильник черги кешуються в Redis 7 через сервіс RedisStateCacheService.
+Кожній таблиці бази даних відповідає JPA-сутність, у якій зв’язки між таблицями описуються анотаціями @ManyToOne та @OneToOne, а додаткові дані телеметрії відображаються у тип JSONB. Для виконання операцій пошуку, фільтрації, збереження та перевірки ідемпотентності створено типізовані інтерфейси-репозиторії, успадковані від JpaRepository, які автоматично генерують параметризовані SQL-запити.
+JPA-сутність заявки на доставку:
+package com.ochkas.robotdelivery.entity;
+
+import com.ochkas.robotdelivery.entity.enums.DeliveryStatus;
+import com.ochkas.robotdelivery.entity.enums.RequestPriority;
+import jakarta.persistence.*;
+import lombok.*;
+
+import java.time.Instant;
+import java.util.UUID;
+
+@Entity
+@Table(name = "delivery_requests")
+@Getter @Setter @NoArgsConstructor @AllArgsConstructor @Builder
+public class DeliveryRequest {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.UUID)
+    private UUID id;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "requester_id", nullable = false)
+    private User requester;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "recipient_user_id")
+    private User recipient;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "assigned_robot_id")
+    private Robot assignedRobot;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "origin_station_id", nullable = false)
+    private Station originStation;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "destination_station_id", nullable = false)
+    private Station destinationStation;
+
+    @Column(name = "item_description", nullable = false, length = 500)
+    private String itemDescription;
+
+    @Column(name = "item_weight_grams", nullable = false)
+    private int itemWeightGrams;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 32)
+    private RequestPriority priority;
+
+    @Column(name = "computed_score", nullable = false)
+    private double computedScore;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 32)
+    private DeliveryStatus status;
+
+    @Column(name = "delay_seconds", nullable = false)
+    private int delaySeconds;
+
+    @Column(name = "created_at", nullable = false)
+    private Instant createdAt;
+
+    @Column(name = "assigned_at")
+    private Instant assignedAt;
+
+    @Column(name = "completed_at")
+    private Instant completedAt;
+
+    @Column(name = "updated_at", nullable = false)
+    private Instant updatedAt;
+}
+Репозиторій телеметрії:
+package com.ochkas.robotdelivery.repository;
+
+import com.ochkas.robotdelivery.entity.TelemetryLog;
+import com.ochkas.robotdelivery.entity.enums.TelemetryEventType;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.jpa.repository.JpaRepository;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+
+public interface TelemetryLogRepository extends JpaRepository<TelemetryLog, UUID> {
+    boolean existsByRobotIdAndOccurredAtAndEventType(UUID robotId, Instant occurredAt, TelemetryEventType eventType);
+    List<TelemetryLog> findAllByRobotIdOrderByOccurredAtDesc(UUID robotId, Pageable pageable);
+    List<TelemetryLog> findAllByDeliveryRequestIdOrderByOccurredAtAsc(UUID deliveryRequestId, Pageable pageable);
+    long countByEventType(TelemetryEventType eventType);
+}
+Репозиторій заявок на доставку (методи планувальника):
+package com.ochkas.robotdelivery.repository;
+
+import com.ochkas.robotdelivery.entity.DeliveryRequest;
+import com.ochkas.robotdelivery.entity.enums.DeliveryStatus;
+import org.springframework.data.jpa.repository.JpaRepository;
+
+import java.util.List;
+import java.util.UUID;
+
+public interface DeliveryRequestRepository extends JpaRepository<DeliveryRequest, UUID> {
+    List<DeliveryRequest> findAllByStatusOrderByComputedScoreDescCreatedAtAsc(DeliveryStatus status);
+}
+Репозиторій QR-підтверджень передачі:
+package com.ochkas.robotdelivery.repository;
+
+import com.ochkas.robotdelivery.entity.Handover;
+import org.springframework.data.jpa.repository.JpaRepository;
+
+import java.util.Optional;
+import java.util.UUID;
+
+public interface HandoverRepository extends JpaRepository<Handover, UUID> {
+    Optional<Handover> findByDeliveryRequestId(UUID deliveryRequestId);
+    Optional<Handover> findByQrTokenHash(String qrTokenHash);
+}
+3 ВИСНОВКИ
+У ході виконання лабораторної роботи спроєктовано та реалізовано серверну частину програмної системи доставки невеликих предметів сервісним роботом усередині приміщення. Побудовано UML-діаграму прецедентів, розроблено концептуальну ER-модель та фізичну структуру бази даних із 9 таблиць у СУБД PostgreSQL 16 (із кешуванням стану у Redis 7), реалізовано REST API із підтримкою JWT-автентифікації, ключа X-Robot-Api-Key, динамічного планувальника черги, одноразового QR-підтвердження передачі (SHA-256) та асинхронних LLM-пояснень затримок із резервним аналізатором FALLBACK_RULES, а також налаштовано взаємодію сервера з базою даних за допомогою Spring Data JPA та міграцій Flyway.
