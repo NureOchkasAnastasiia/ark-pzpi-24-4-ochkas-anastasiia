@@ -1,108 +1,91 @@
-// В.1 ОДИН СТИЛЬ У ВСЬОМУ ПРОЄКТІ
-class TelemetryAnalyzer {
-public:
-    void updateParameters(...);
-    SignalAnalysisResult analyze(...);
+// В.1 ЗРОЗУМІЛІ ПРОМІЖНІ КРОКИ
+double dx = to.getMapX() - from.getMapX();
+double dy = to.getMapY() - from.getMapY();
+double planar = Math.hypot(dx, dy);
+double floorPenalty =
+    Math.abs(to.getFloor() - from.getFloor())
+    * getDoubleSetting(
+        "floor_transition_meters",
+        DEFAULT_FLOOR_TRANSITION_METERS);
+return round2(planar + floorPenalty);
 
-private:
-    double safeDistanceCm_;
-    double minNoiseSpeedMps_;
-};
+// В.2 НАЗВИ ТА КОНСТАНТИ
+private static final double
+    DEFAULT_MAX_WEIGHT_GRAMS = 5000.0;
+private static final int
+    DEFAULT_MIN_BATTERY_PERCENT = 20;
 
-// В.2 ТИПИ ТА ПЕРЕВІРКА МЕЖ
-enum class ButtonAction : uint8_t {
-    NONE,
-    SINGLE_CLICK,
-    DOUBLE_CLICK,
-    LONG_PRESS
-};
+public double calculateRequiredBattery(...) { ... }
+public long estimateObstaclePenaltySeconds(...) { ... }
 
-int clamped = std::clamp(rawValue, 0, 4095);
+// В.3 ПОСЛІДОВНЕ ФОРМАТУВАННЯ ГІЛОК
+if (mineOnly) {
+    UUID uid = SecurityUtils.currentUser().getId();
+    items = status != null
+        ? deliveryRepository
+            .findAllByRequesterIdAndStatusOrderByCreatedAtDesc(
+                uid, status)
+        : deliveryRepository
+            .findAllByRequesterIdOrderByCreatedAtDesc(uid);
+}
 
-// В.3 ПЕРЕВІРКА ПАРАМЕТРІВ НА ВХОДІ
-wheelTickMeters_ =
-    std::clamp(wheelTickMeters, 0.0001, 0.1);
-safeDistanceCm_ =
-    std::clamp(safeDistanceCm, 10.0, 400.0);
-maxValidObstacleCm_ =
-    std::clamp(maxValidObstacleCm,
-               safeDistanceCm_, 500.0);
-emaAlpha_ =
-    std::clamp(emaAlpha, 0.05, 1.0);
+// В.4 ПРОМІЖНІ РЕЗУЛЬТАТИ МАРШРУТУ
+double requiredBattery =
+    calculateRequiredBattery(
+        total, weightGrams, DEFAULT_MAX_WEIGHT_GRAMS);
+double currentBattery =
+    robot != null ? robot.getBatteryPercent() : 100.0;
+double residualBattery =
+    round2(currentBattery - requiredBattery);
+boolean feasible =
+    residualBattery >= minBattery;
 
-// В.4 ПЕРЕДАВАННЯ ДАНИХ БЕЗ ЗАЙВОГО КОПІЮВАННЯ
-template <typename T, std::size_t Capacity>
-class RingBuffer {
-public:
-    bool push(const T& item) {
-        bool overflowed = (count_ == Capacity);
-        buffer_[head_] = item;
-        head_ = (head_ + 1) % Capacity;
-        if (overflowed) {
-            tail_ = (tail_ + 1) % Capacity;
-            droppedCount_++;
-        } else {
-            count_++;
+// В.5 ОБРОБКА КОНКРЕТНОЇ ПОМИЛКИ
+return settingRepository.findById(key)
+    .map(setting -> {
+        try {
+            return Double.parseDouble(
+                setting.getSettingValue().trim());
+        } catch (NumberFormatException error) {
+            return fallback;
         }
-        return overflowed;
-    }
-};
+    })
+    .orElse(fallback);
 
-// В.5 ДО РЕФАКТОРИНГУ: ВИЯВЛЕННЯ ШУМОВОЇ ЗУПИНКИ
-bool invalidDistanceSpike =
-    (rawDistanceCm <= 0.0) ||
-    (rawDistanceCm > maxValidObstacleCm_);
-bool falseStopAtHighSpeed =
-    (rawDistanceCm > safeDistanceCm_) &&
-    (speedMps > minNoiseSpeedMps_);
-bool noiseSuspected =
-    (eventType == TelemetryEventType::OBSTACLE_STOP) &&
-    (invalidDistanceSpike || falseStopAtHighSpeed);
-
-// В.6 ПІСЛЯ РЕФАКТОРИНГУ: ВИДІЛЕННЯ МЕТОДУ
-bool noiseSuspected =
-    isNoiseSuspected(eventType, rawDistanceCm, speedMps);
-
-bool isNoiseSuspected(
-    TelemetryEventType eventType, double rawDistanceCm,
-    double speedMps) const {
-  const bool invalidDistance =
-      rawDistanceCm <= 0.0 ||
-      rawDistanceCm > maxValidObstacleCm_;
-  const bool stopAtHighSpeed =
-      rawDistanceCm > safeDistanceCm_ &&
-      speedMps > minNoiseSpeedMps_;
-  return eventType == TelemetryEventType::OBSTACLE_STOP &&
-         (invalidDistance || stopAtHighSpeed);
+// В.6 OPTIONAL ТА ВИБІР РОБОТА
+public Optional<RobotCandidate> selectOptimalRobot(
+    List<Robot> idleRobots, DeliveryRequest request) {
+    return idleRobots.stream()
+        .map(robot -> new RobotCandidate(
+            robot, evaluateRoute(robot,
+                request.getOriginStation(),
+                request.getDestinationStation(),
+                request.getItemWeightGrams())))
+        .filter(candidate -> candidate.metrics().feasible())
+        .min(Comparator.comparingLong(
+            (RobotCandidate candidate) ->
+                candidate.metrics().etaSeconds()));
 }
 
-// В.7 РЕФАКТОРИНГ: ІМЕНОВАНІ КОНСТАНТИ
-constexpr double maxDelaySeconds = 300.0;
-constexpr double maxEvents = 5.0;
-constexpr double maxBatteryPercent = 100.0;
-constexpr double delayWeight = 40.0;
-constexpr double incidentWeight = 35.0;
-constexpr double batteryWeight = 25.0;
+// В.7 JAVADOC
+/**
+ * Розраховує прогнозовану витрату акумулятора.
+ *
+ * @param totalMeters повна відстань маршруту
+ * @param weightGrams маса вантажу в грамах
+ * @param maxWeightGrams гранична маса
+ * @return відсоток потрібного заряду
+ */
+public double calculateRequiredBattery(
+    double totalMeters, int weightGrams,
+    double maxWeightGrams) { ... }
 
-double delayComponent =
-    (1.0 - std::min(1.0, clampedDelay / maxDelaySeconds))
-    * delayWeight;
-double incidentComponent =
-    (1.0 - std::min(1.0,
-        static_cast<double>(obstacleStops + markerLost) / maxEvents))
-    * incidentWeight;
-double batteryComponent =
-    (static_cast<double>(clampedBat) / maxBatteryPercent)
-    * batteryWeight;
-
-// РЕФАКТОРИНГ: ПОЯСНЮВАЛЬНА ЗМІННА
-const bool longPressReached =
-    result == ButtonAction::NONE && stableState_ &&
-    !longReported_ &&
-    (nowMs - pressStartMs_) >= longPressMs_;
-
-if (longPressReached) {
-    longReported_ = true;
-    waitingSecondClick_ = false;
-    result = ButtonAction::LONG_PRESS;
+// ПЕРЕВІРКА СТАТУСУ ПЕРЕД ЙОГО ЗМІНОЮ
+if (d.getStatus() == DeliveryStatus.DELIVERED
+        || d.getStatus() == DeliveryStatus.CANCELLED) {
+    throw new IllegalArgumentException(
+        "Cannot cancel delivery in status " + d.getStatus());
 }
+
+d.setStatus(DeliveryStatus.CANCELLED);
+d.setUpdatedAt(Instant.now());
