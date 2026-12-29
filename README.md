@@ -1,6 +1,6 @@
 akr-pzpi-24-4-ochkas-anastasiia
 
-pzpi-24-4
+ПЗПІ-24-4
 
 Очкас Анастасія Кирилівна
 
